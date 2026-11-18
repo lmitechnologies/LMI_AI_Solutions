@@ -135,31 +135,8 @@ class _TADONNXExportAdapter(nn.Module):
         # Mirror TolerantAnomalyDINOModel.forward's inference branch decision once
         # at export construction time. This avoids tracing the expensive DINO path
         # twice merely to inspect whether the first result was a Tensor.
-        detector_only = bool(getattr(self.inner, "detector_only", False))
-        strict_stock = bool(getattr(self.inner, "strict_stock_when_damping_one", False))
-        emit_patch_class = bool(getattr(self.inner, "emit_patch_class", False))
-        image_accept = bool(getattr(self.inner, "image_accept_enable", False))
-        projected_accept = bool(getattr(self.inner, "projected_image_accept_enable", False))
-        reject_boost = bool(getattr(self.inner, "image_reject_boost_enable", False))
-        reject_lambda_value = getattr(self.inner, "image_reject_boost_lambda", 0.0)
-        if torch.is_tensor(reject_lambda_value):
-            reject_lambda = float(reject_lambda_value.detach().float().cpu())
-        else:
-            reject_lambda = float(reject_lambda_value)
-        accept_damping_value = getattr(self.inner, "accept_damping", 1.0)
-        if torch.is_tensor(accept_damping_value):
-            accept_damping = float(accept_damping_value.detach().float().cpu())
-        else:
-            accept_damping = float(accept_damping_value)
-        stock_compat = (
-            strict_stock
-            and not emit_patch_class
-            and not image_accept
-            and not projected_accept
-            and (not reject_boost or reject_lambda == 0.0)
-            and accept_damping == 1.0
-        )
-        self._use_tolerance_forward = not detector_only and not stock_compat and callable(getattr(self.inner, "_tolerance_forward", None))
+        stock_compat = bool(self.inner.stock_compatible_inference())
+        self._use_tolerance_forward = not stock_compat and callable(getattr(self.inner, "_tolerance_forward", None))
 
         # PostProcessor is a Lightning callback, not necessarily callable. Keep a
         # plain reference and invoke its ``forward`` method explicitly when present.
@@ -246,11 +223,16 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         # normally consumes this key and expands it into diagnostic/deployment
         # target lists; accepting it here also makes direct/legacy construction safe.
         target_precision: float | None = None,
-        # Remove REJECT residuals already supported by ACCEPT before projection.
-        shared_residual_decontamination_enable: bool = True,
+        # Opt-in: drop REJECT residuals already supported by ACCEPT (see torch model docstring).
+        shared_residual_decontamination_enable: bool = False,
         shared_residual_decontamination_percentile: float = 95.0,
         shared_residual_decontamination_use_magnitude: bool = True,
         shared_residual_decontamination_min_accept_samples: int = 8,
+        shared_residual_decontamination_scope: str = "raw",
+        shared_residual_decontamination_radius_mode: str = "local",
+        shared_residual_decontamination_local_radius_scale: float = 1.0,
+        shared_residual_decontamination_min_keep_per_image: int = 1,
+        shared_residual_decontamination_keep_topk_per_image: int = 0,
         t_normal: float = 0.1,
         t_known: float = 0.5,
         t_accept_known: float | None = None,
@@ -567,6 +549,11 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             shared_residual_decontamination_percentile=shared_residual_decontamination_percentile,
             shared_residual_decontamination_use_magnitude=shared_residual_decontamination_use_magnitude,
             shared_residual_decontamination_min_accept_samples=shared_residual_decontamination_min_accept_samples,
+            shared_residual_decontamination_scope=shared_residual_decontamination_scope,
+            shared_residual_decontamination_radius_mode=shared_residual_decontamination_radius_mode,
+            shared_residual_decontamination_local_radius_scale=shared_residual_decontamination_local_radius_scale,
+            shared_residual_decontamination_min_keep_per_image=shared_residual_decontamination_min_keep_per_image,
+            shared_residual_decontamination_keep_topk_per_image=shared_residual_decontamination_keep_topk_per_image,
             t_normal=t_normal,
             t_known=t_known,
             t_accept_known=t_accept_known,
@@ -1018,6 +1005,8 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                 else:
                     batch_imgs, batch_paths = batch, None
                 batch_imgs = batch_imgs.to(self.device, dtype=self.model.memory_bank.dtype)
+                # Same token geometry as inference (centre crop, not the patch-embed's bottom/right floor).
+                batch_imgs = self.model.center_crop_to_patch_multiple(batch_imgs)
                 feats, intermediate_feats = self.model.extract_features_with_context(batch_imgs)
                 grid_size = self.model._grid_size_from_input(batch_imgs)
                 reject_types = None
@@ -2459,6 +2448,11 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                 "shared_residual_decontamination_percentile": float(self.model.shared_residual_decontamination_percentile),
                 "shared_residual_decontamination_use_magnitude": bool(self.model.shared_residual_decontamination_use_magnitude),
                 "shared_residual_decontamination_min_accept_samples": int(self.model.shared_residual_decontamination_min_accept_samples),
+                "shared_residual_decontamination_scope": str(self.model.shared_residual_decontamination_scope),
+                "shared_residual_decontamination_radius_mode": str(self.model.shared_residual_decontamination_radius_mode),
+                "shared_residual_decontamination_local_radius_scale": float(self.model.shared_residual_decontamination_local_radius_scale),
+                "shared_residual_decontamination_min_keep_per_image": int(self.model.shared_residual_decontamination_min_keep_per_image),
+                "shared_residual_decontamination_keep_topk_per_image": int(self.model.shared_residual_decontamination_keep_topk_per_image),
                 "shared_residual_decontamination_summary": dict(self.model.shared_residual_decontamination_last_summary),
                 "residual_projection_use_magnitude": bool(self.model.residual_projection_use_magnitude),
                 "residual_projection_use_relative_xy": bool(self.model.residual_projection_use_relative_xy),

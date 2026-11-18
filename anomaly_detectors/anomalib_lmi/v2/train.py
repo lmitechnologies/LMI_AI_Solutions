@@ -21,7 +21,7 @@ from anomalib.pre_processing.utils.transform import disable_antialiasing
 # import before anomalib to avoid partial-init circular import
 from torchvision.transforms import v2
 
-from .models import TolerantAnomalyDINO  # noqa: F401 — registers class into anomalib.models
+from .models import TolerantAnomalyDINO
 from .tiling import TilerConfigCallback
 from .training_hooks import notify_model_exported, prepare_model_training_config
 

@@ -830,15 +830,14 @@ def test_patchcore_cli_float16_bank_is_half_float32(tmp_path):
 # TolerantAnomalyDINO (.pt) tests
 # ---------------------------------------------------------------------------
 
-TAD_MODEL_PATH = (
-    "/home/justice.vidal/projects/lmi_anomalib_utils/training/BMX_cap_ad/TolerantAnomalyDINO/dataset/v68/weights/torch/model.pt"
-)
+# No TAD model is bundled; point TAD_MODEL_PATH at a trained weights/torch/model.pt to run these tests.
+TAD_MODEL_PATH = os.environ.get("TAD_MODEL_PATH", "")
 
 
 @pytest.fixture(scope="module")
 def tad_model():
-    if not os.path.isfile(TAD_MODEL_PATH):
-        pytest.skip(f"TAD model not found: {TAD_MODEL_PATH}")
+    if not TAD_MODEL_PATH or not os.path.isfile(TAD_MODEL_PATH):
+        pytest.skip(f"TAD model not found (set TAD_MODEL_PATH): {TAD_MODEL_PATH!r}")
     return AnomalyModelV2(TAD_MODEL_PATH, device=DEVICE)
 
 

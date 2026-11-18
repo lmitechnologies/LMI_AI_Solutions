@@ -219,7 +219,7 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         # Optional REJECT-bank decontamination. Appended to preserve all existing
         # positional-call meanings. When both tolerance banks exist, remove REJECT
         # residuals already supported by ACCEPT before PCA/projection fitting.
-        shared_residual_decontamination_enable: bool = True,
+        shared_residual_decontamination_enable: bool = False,
         shared_residual_decontamination_percentile: float = 95.0,
         shared_residual_decontamination_use_magnitude: bool = True,
         shared_residual_decontamination_min_accept_samples: int = 8,
@@ -230,6 +230,12 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         # and takes precedence over this cap.
         normal_bank_max_size: int | None = 65536,
         normal_bank_cap_seed: int = 1337,
+        # Decontamination policy (see _decontaminate_shared_reject_residuals).
+        shared_residual_decontamination_scope: Literal["raw", "projection", "both"] = "raw",
+        shared_residual_decontamination_radius_mode: Literal["global", "local"] = "local",
+        shared_residual_decontamination_local_radius_scale: float = 1.0,
+        shared_residual_decontamination_min_keep_per_image: int = 1,
+        shared_residual_decontamination_keep_topk_per_image: int = 0,
     ) -> None:
         super().__init__(
             num_neighbours=num_neighbours,
@@ -262,6 +268,19 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             raise ValueError("shared_residual_decontamination_percentile must be in (0, 100]")
         self.shared_residual_decontamination_use_magnitude = bool(shared_residual_decontamination_use_magnitude)
         self.shared_residual_decontamination_min_accept_samples = max(2, int(shared_residual_decontamination_min_accept_samples))
+        self.shared_residual_decontamination_scope = str(shared_residual_decontamination_scope).strip().lower()
+        if self.shared_residual_decontamination_scope not in {"raw", "projection", "both"}:
+            raise ValueError("shared_residual_decontamination_scope must be raw, projection, or both")
+        self.shared_residual_decontamination_radius_mode = str(shared_residual_decontamination_radius_mode).strip().lower()
+        if self.shared_residual_decontamination_radius_mode not in {"global", "local"}:
+            raise ValueError("shared_residual_decontamination_radius_mode must be global or local")
+        self.shared_residual_decontamination_local_radius_scale = float(shared_residual_decontamination_local_radius_scale)
+        if self.shared_residual_decontamination_local_radius_scale <= 0.0:
+            raise ValueError("shared_residual_decontamination_local_radius_scale must be > 0")
+        self.shared_residual_decontamination_min_keep_per_image = max(0, int(shared_residual_decontamination_min_keep_per_image))
+        self.shared_residual_decontamination_keep_topk_per_image = max(0, int(shared_residual_decontamination_keep_topk_per_image))
+        if 0 < self.shared_residual_decontamination_keep_topk_per_image < self.shared_residual_decontamination_min_keep_per_image:
+            raise ValueError("shared_residual_decontamination_keep_topk_per_image must be 0 or >= min_keep_per_image")
         self.shared_residual_decontamination_last_summary: dict[str, object] = {
             "status": "not_run",
             "enabled": self.shared_residual_decontamination_enable,
@@ -554,6 +573,17 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         self.reject_projection_magnitude_store: dict[str, list[torch.Tensor]] = {}
         self.reject_projection_xy_store: dict[str, list[torch.Tensor]] = {}
         self.reject_projection_intermediate_store: dict[str, list[torch.Tensor]] = {}
+        # Global raw-bank row ids per projection-store row, so one decontamination
+        # decision drives both stores without re-deriving it in another dtype.
+        self.reject_projection_row_store: dict[str, list[torch.Tensor]] = {}
+        # Python-only REJECT provenance used by per-image decontamination.
+        self.reject_image_id_store: list[torch.Tensor] = []
+        self.reject_image_types: list[str] = []
+        self._reject_row_count = 0
+        self._reject_image_ids: torch.Tensor | None = None
+        # Unfiltered/filtered REJECT tensors used for projection fitting when the
+        # decontamination scope differs between raw kNN and projection heads.
+        self._projection_reject_reference: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     # ------------------------------------------------------------------
     # Normal detector helpers
@@ -630,6 +660,16 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         self._cached_final_features = final
         self._cached_intermediate_features = intermediate
         return final
+
+    def center_crop_to_patch_multiple(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        """Centre-crop ``[B,C,H,W]`` to a patch multiple, matching inference token geometry."""
+        patch_size = int(self.feature_encoder.patch_size)
+        h, w = int(input_tensor.shape[-2]), int(input_tensor.shape[-1])
+        crop_h, crop_w = h % patch_size, w % patch_size
+        if crop_h == 0 and crop_w == 0:
+            return input_tensor
+        top, left = crop_h // 2, crop_w // 2
+        return input_tensor[..., top : top + h - crop_h, left : left + w - crop_w]
 
     def _grid_size_from_input(self, input_tensor: torch.Tensor) -> tuple[int, int]:
         patch_size = int(self.feature_encoder.patch_size)
@@ -1092,7 +1132,24 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         xy_store = self.accept_xy_store if label == "accept" else self.reject_xy_store
         intermediate_store = self.accept_intermediate_store if label == "accept" else self.reject_intermediate_store
 
+        # Match inference: background patches never become tolerance residuals.
+        foreground: torch.Tensor | None = None
+        if self.masking:
+            if grid_size is None:
+                side = int(round(math.sqrt(features.shape[1])))
+                if side * side != features.shape[1]:
+                    raise ValueError("grid_size is required for masking when patch tokens are not square")
+                grid_size = (side, side)
+            masks_np = self.compute_background_masks(features.detach().cpu().numpy(), grid_size)
+            foreground = torch.from_numpy(masks_np).to(self.memory_bank.device).bool()
+
         for image_i, image_features in enumerate(features):
+            reject_type = ""
+            if label == "reject":
+                if reject_types is not None and image_i < len(reject_types):
+                    reject_type = str(reject_types[image_i])
+                image_id = len(self.reject_image_types)
+                self.reject_image_types.append(reject_type)
             # Keep the original feature precision for v8.2 local FP32 reranking;
             # _normal_knn() casts a separate copy for the full-bank detector search.
             image_features = F.normalize(
@@ -1101,7 +1158,10 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                 dim=1,
             )
             normal_anchor, d_n, anchor_indices, anchor_weights = self._normal_knn(image_features)
-            candidate_idx = torch.nonzero(d_n > self.residual_creation_threshold, as_tuple=False).squeeze(1)
+            is_candidate = d_n > self.residual_creation_threshold
+            if foreground is not None:
+                is_candidate = is_candidate & foreground[image_i].to(is_candidate.device)
+            candidate_idx = torch.nonzero(is_candidate, as_tuple=False).squeeze(1)
             if candidate_idx.numel() == 0:
                 continue
 
@@ -1125,6 +1185,12 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             selected_magnitude = magnitude[valid]
             dir_store.append(direction.detach())
             mag_store.append(selected_magnitude.detach())
+            row_ids: torch.Tensor | None = None
+            if label == "reject":
+                n_rows = int(direction.shape[0])
+                row_ids = torch.arange(self._reject_row_count, self._reject_row_count + n_rows, dtype=torch.long)
+                self._reject_row_count += n_rows
+                self.reject_image_id_store.append(torch.full((n_rows,), image_id, dtype=torch.long))
 
             selected_xy: torch.Tensor | None = None
             if self.residual_projection_use_relative_xy:
@@ -1166,9 +1232,8 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                 intermediate_store.append(selected_intermediate.detach())
 
             if label == "reject" and self.residual_projection_enable:
-                reject_type = ""
-                if reject_types is not None and image_i < len(reject_types):
-                    reject_type = str(reject_types[image_i])
+                assert row_ids is not None
+                self.reject_projection_row_store.setdefault(reject_type, []).append(row_ids)
                 self.reject_projection_store.setdefault(reject_type, []).append(direction.detach())
                 self.reject_projection_magnitude_store.setdefault(reject_type, []).append(selected_magnitude.detach())
                 if selected_xy is not None:
@@ -1236,16 +1301,14 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
 
         return torch.cat(out_dist, dim=0), torch.cat(out_idx, dim=0)
 
-    def _shared_residual_decontamination_thresholds(
+    def _shared_residual_decontamination_support(
         self,
-    ) -> tuple[float, float | None] | None:
-        """Estimate conservative ACCEPT-support radii from ACCEPT residuals only.
+    ) -> tuple[float, float | None, torch.Tensor, torch.Tensor] | None:
+        """Estimate ACCEPT-support radii from ACCEPT residuals only.
 
-        Direction support is the configured percentile of leave-one-out nearest
-        ACCEPT cosine distances. If magnitude-aware decontamination is enabled,
-        a second support radius is estimated from the transformed residual
-        magnitude difference to that same nearest ACCEPT neighbour. No REJECT
-        examples participate in threshold estimation.
+        Returns ``(direction_cutoff, magnitude_cutoff, accept_loo_dist, accept_loo_mag_delta)``.
+        Cutoffs are the configured percentile of leave-one-out nearest-ACCEPT distances;
+        the per-row LOO vectors drive ``radius_mode="local"``. No REJECT rows participate.
         """
         n_accept = int(self.accept_dir_bank.shape[0]) if self.accept_dir_bank.ndim == 2 else 0
         if n_accept < self.shared_residual_decontamination_min_accept_samples:
@@ -1270,53 +1333,85 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         q = self.shared_residual_decontamination_percentile / 100.0
         direction_cutoff = float(torch.quantile(loo_dist[valid].float(), q).item())
 
+        accept_mag = self._transform_projection_magnitude(self.accept_mag_bank).to(device=loo_idx.device, dtype=torch.float32)
+        loo_mag_delta = (accept_mag - accept_mag.index_select(0, loo_idx.clamp_min(0))).abs()
+        loo_mag_delta = torch.where(valid, loo_mag_delta, torch.full_like(loo_mag_delta, float("inf")))
         magnitude_cutoff: float | None = None
         if self.shared_residual_decontamination_use_magnitude:
-            accept_mag = self._transform_projection_magnitude(self.accept_mag_bank).to(device=loo_idx.device, dtype=torch.float32)
-            rows = torch.nonzero(valid, as_tuple=False).squeeze(1)
-            neighbors = loo_idx.index_select(0, rows)
-            mag_delta = (accept_mag.index_select(0, rows) - accept_mag.index_select(0, neighbors)).abs()
-            magnitude_cutoff = float(torch.quantile(mag_delta.float(), q).item())
+            magnitude_cutoff = float(torch.quantile(loo_mag_delta[valid].float(), q).item())
 
-        return direction_cutoff, magnitude_cutoff
+        loo_dist = torch.where(valid, loo_dist, torch.full_like(loo_dist, float("inf")))
+        return direction_cutoff, magnitude_cutoff, loo_dist, loo_mag_delta
 
-    def _shared_reject_residual_mask(
+    def _shared_reject_residual_scores(
         self,
         reject_dirs: torch.Tensor,
         reject_mags: torch.Tensor,
-        *,
-        direction_cutoff: float,
-        magnitude_cutoff: float | None,
-    ) -> torch.Tensor:
-        """Return mask of REJECT residuals that are already supported by ACCEPT.
+        support: tuple[float, float | None, torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(shared, specificity)`` for REJECT rows against ACCEPT support.
 
-        A residual is considered shared when its direction lies within the learned
-        ACCEPT support radius. With the default magnitude-aware policy, severity
-        must also be compatible with ACCEPT; this preserves same-direction but
-        materially stronger/weaker residuals as potentially reject-specific.
+        ``shared`` marks rows inside ACCEPT support. In ``local`` mode the radius is the
+        nearest ACCEPT row's own LOO distance (times ``local_radius_scale``), capped by the
+        global percentile cutoff so sparse ACCEPT outliers cannot absorb REJECT rows.
+        ``specificity`` = distance / radius (higher is more REJECT-specific; > 1 means outside).
         """
         if reject_dirs.numel() == 0:
-            return torch.zeros((0,), device=reject_dirs.device, dtype=torch.bool)
+            empty = torch.zeros((0,), device=reject_dirs.device)
+            return empty.bool(), empty.float()
 
+        direction_cutoff, magnitude_cutoff, loo_dist, loo_mag_delta = support
         distance, accept_idx = self._nearest_accept_support_match(
             reject_dirs,
             self.accept_dir_bank,
             exclude_aligned_self=False,
         )
-        # Tiny numerical slack only; the behavior-defining radius comes entirely
-        # from the ACCEPT leave-one-out distribution above.
-        shared = torch.isfinite(distance) & (accept_idx >= 0) & (distance <= float(direction_cutoff) + 1.0e-7)
+        found = torch.isfinite(distance) & (accept_idx >= 0)
+        safe_idx = accept_idx.clamp_min(0)
+        eps = 1.0e-6
+
+        dir_radius = torch.full_like(distance, float(direction_cutoff))
+        if self.shared_residual_decontamination_radius_mode == "local":
+            local = loo_dist.to(distance.device).index_select(0, safe_idx) * self.shared_residual_decontamination_local_radius_scale
+            dir_radius = torch.minimum(dir_radius, local)
+        dir_radius = dir_radius.clamp_min(eps)
+        # Tiny numerical slack only; the radius itself comes from ACCEPT.
+        shared = found & (distance <= dir_radius + 1.0e-7)
+        specificity = distance / dir_radius
 
         if magnitude_cutoff is not None:
             if reject_mags.numel() == 0 or reject_mags.shape[0] != reject_dirs.shape[0]:
                 raise RuntimeError("Shared-residual decontamination requires aligned REJECT magnitude values")
-            accept_mag = self._transform_projection_magnitude(self.accept_mag_bank).to(device=reject_dirs.device, dtype=torch.float32)
-            reject_mag = self._transform_projection_magnitude(reject_mags).to(device=reject_dirs.device, dtype=torch.float32)
-            nearest_mag = accept_mag.index_select(0, accept_idx.clamp_min(0))
-            magnitude_close = (reject_mag - nearest_mag).abs() <= float(magnitude_cutoff) + 1.0e-7
-            shared = shared & magnitude_close
+            accept_mag = self._transform_projection_magnitude(self.accept_mag_bank).to(device=distance.device, dtype=torch.float32)
+            reject_mag = self._transform_projection_magnitude(reject_mags).to(device=distance.device, dtype=torch.float32)
+            mag_delta = (reject_mag - accept_mag.index_select(0, safe_idx)).abs()
+            mag_radius = torch.full_like(mag_delta, float(magnitude_cutoff))
+            if self.shared_residual_decontamination_radius_mode == "local":
+                local_mag = loo_mag_delta.to(distance.device).index_select(0, safe_idx)
+                local_mag = local_mag * self.shared_residual_decontamination_local_radius_scale
+                mag_radius = torch.minimum(mag_radius, local_mag)
+            mag_radius = mag_radius.clamp_min(eps)
+            shared = shared & (mag_delta <= mag_radius + 1.0e-7)
+            specificity = torch.maximum(specificity, mag_delta / mag_radius)
 
-        return shared
+        specificity = torch.where(found, specificity, torch.full_like(specificity, float("inf")))
+        return shared, specificity
+
+    @staticmethod
+    def _rank_within_groups(group_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        """Return each row's 0-based rank by descending ``scores`` within its group."""
+        n = int(group_ids.shape[0])
+        if n == 0:
+            return torch.zeros((0,), dtype=torch.long, device=group_ids.device)
+        by_score = torch.argsort(-scores.float(), stable=True)
+        by_group = torch.argsort(group_ids.index_select(0, by_score), stable=True)
+        order = by_score.index_select(0, by_group)
+        _, counts = torch.unique_consecutive(group_ids.index_select(0, order), return_counts=True)
+        starts = torch.cumsum(counts, dim=0) - counts
+        sorted_rank = torch.arange(n, device=group_ids.device) - torch.repeat_interleave(starts, counts)
+        rank = torch.empty_like(sorted_rank)
+        rank[order] = sorted_rank
+        return rank
 
     @staticmethod
     def _apply_keep_mask(bank: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
@@ -1328,204 +1423,209 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         idx = torch.nonzero(keep.to(device=bank.device), as_tuple=False).squeeze(1)
         return bank.index_select(0, idx)
 
-    def _decontaminate_reject_projection_stores(
-        self,
-        *,
-        direction_cutoff: float,
-        magnitude_cutoff: float | None,
-    ) -> tuple[int, int]:
-        """Apply the same shared-residual filter to reject-type projection stores."""
+    def _filter_reject_projection_stores(self, keep: torch.Tensor) -> tuple[int, int]:
+        """Apply a raw-bank keep mask to the per-type projection stores via row ids."""
         if not self.residual_projection_enable or not self.reject_projection_store:
             return 0, 0
-
+        keep_cpu = keep.detach().to("cpu")
+        stores = (
+            self.reject_projection_store,
+            self.reject_projection_magnitude_store,
+            self.reject_projection_xy_store,
+            self.reject_projection_intermediate_store,
+        )
         before_total = 0
         after_total = 0
         for name in list(self.reject_projection_store):
-            dir_chunks = self.reject_projection_store.get(name, [])
-            mag_chunks = self.reject_projection_magnitude_store.get(name, [])
-            if not dir_chunks or not mag_chunks:
+            row_chunks = self.reject_projection_row_store.get(name, [])
+            rows = torch.cat(row_chunks, dim=0) if row_chunks else torch.zeros((0,), dtype=torch.long)
+            n = int(rows.shape[0])
+            for store in stores:
+                chunks = store.get(name, [])
+                if chunks and int(sum(int(c.shape[0]) for c in chunks)) != n:
+                    raise RuntimeError(f"Projection store row-id misalignment for reject type {name!r}")
+            before_total += n
+            idx = torch.nonzero(keep_cpu.index_select(0, rows), as_tuple=False).squeeze(1)
+            after_total += int(idx.shape[0])
+            if idx.numel() == 0:
+                for store in (*stores, self.reject_projection_row_store):
+                    store.pop(name, None)
                 continue
-            dirs = torch.cat(dir_chunks, dim=0)
-            mags = torch.cat(mag_chunks, dim=0)
-            if dirs.shape[0] != mags.shape[0]:
-                raise RuntimeError(
-                    f"Projection direction/magnitude count mismatch during decontamination for {name!r}: {dirs.shape[0]} vs {mags.shape[0]}"
-                )
-            before_total += int(dirs.shape[0])
-
-            # The deployed raw residual banks are stored in the model dtype
-            # (typically FP16), while projection stores intentionally retain FP32
-            # reference vectors for fitting. Decontamination must make its keep/drop
-            # decision in the *same numerical domain* as the raw reject bank;
-            # otherwise a residual exactly near the ACCEPT support boundary can
-            # quantize to opposite sides and the two stores become off by one (or
-            # more). Quantize only temporary comparison copies. Keep the original
-            # FP32 projection vectors for projection fitting.
-            compare_dirs = dirs.to(
-                device=self.accept_dir_bank.device,
-                dtype=self.reject_dir_bank.dtype,
-            )
-            compare_mags = mags.to(
-                device=self.accept_mag_bank.device,
-                dtype=self.reject_mag_bank.dtype,
-            )
-            shared = self._shared_reject_residual_mask(
-                compare_dirs,
-                compare_mags,
-                direction_cutoff=direction_cutoff,
-                magnitude_cutoff=magnitude_cutoff,
-            )
-            # Index the original projection-store tensors, not the quantized
-            # comparison copies.
-            keep = (~shared).to(device=dirs.device)
-            after_total += int(keep.sum().item())
-
-            if keep.any():
-                idx = torch.nonzero(keep, as_tuple=False).squeeze(1)
-                self.reject_projection_store[name] = [dirs.index_select(0, idx).detach()]
-                self.reject_projection_magnitude_store[name] = [mags.index_select(0, idx).detach()]
-
-                if self.residual_projection_use_relative_xy:
-                    xy_chunks = self.reject_projection_xy_store.get(name, [])
-                    if not xy_chunks:
-                        raise RuntimeError(f"Missing XY context during decontamination for reject type {name!r}")
-                    xy = torch.cat(xy_chunks, dim=0)
-                    if xy.shape[0] != dirs.shape[0]:
-                        raise RuntimeError(
-                            f"Projection direction/XY count mismatch during decontamination for {name!r}: {dirs.shape[0]} vs {xy.shape[0]}"
-                        )
-                    self.reject_projection_xy_store[name] = [xy.index_select(0, idx).detach()]
-
-                if self.residual_projection_intermediate_enabled:
-                    inter_chunks = self.reject_projection_intermediate_store.get(name, [])
-                    if not inter_chunks:
-                        raise RuntimeError(f"Missing intermediate context during decontamination for reject type {name!r}")
-                    intermediate = torch.cat(inter_chunks, dim=0)
-                    if intermediate.shape[0] != dirs.shape[0]:
-                        raise RuntimeError(
-                            f"Projection direction/intermediate count mismatch during decontamination for {name!r}: "
-                            f"{dirs.shape[0]} vs {intermediate.shape[0]}"
-                        )
-                    self.reject_projection_intermediate_store[name] = [intermediate.index_select(0, idx).detach()]
-            else:
-                self.reject_projection_store.pop(name, None)
-                self.reject_projection_magnitude_store.pop(name, None)
-                self.reject_projection_xy_store.pop(name, None)
-                self.reject_projection_intermediate_store.pop(name, None)
-
+            for store in stores:
+                chunks = store.get(name, [])
+                if chunks:
+                    tensor = torch.cat(chunks, dim=0)
+                    store[name] = [tensor.index_select(0, idx.to(tensor.device)).detach()]
+            self.reject_projection_row_store[name] = [rows.index_select(0, idx)]
         return before_total, after_total
 
-    def _decontaminate_shared_reject_residuals(self) -> dict[str, object]:
-        """Remove ACCEPT-supported residuals from the REJECT reference bank.
+    def _projection_reject_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """REJECT (dirs, mags, xy, intermediate) used to fit/encode projection heads."""
+        if self._projection_reject_reference is not None:
+            return self._projection_reject_reference
+        return self.reject_dir_bank, self.reject_mag_bank, self.reject_xy_bank, self.reject_intermediate_dir_bank
 
-        This is a reference-only operation executed after ACCEPT and REJECT banks
-        have both been collected and before PCA/projection fitting or threshold
-        calibration. It specifically addresses image-level label contamination:
-        an acceptable local feature can coexist with a true reject feature in a
-        REJECT image and should not become a reject prototype merely because of
-        the image label.
+    def _clear_projection_fit_state(self) -> None:
+        """Release fit-only REJECT references once projection heads/banks are built."""
+        self.reject_projection_store.clear()
+        self.reject_projection_magnitude_store.clear()
+        self.reject_projection_xy_store.clear()
+        self.reject_projection_intermediate_store.clear()
+        self.reject_projection_row_store.clear()
+        self._projection_reject_reference = None
+
+    def _decontaminate_shared_reject_residuals(self) -> dict[str, object]:
+        """Remove ACCEPT-supported residuals from the REJECT reference.
+
+        Addresses image-level label contamination: an acceptable local feature inside a
+        REJECT image should not become a REJECT prototype. Rows inside ACCEPT support are
+        dropped, except that each REJECT image keeps its ``min_keep_per_image`` most
+        REJECT-specific rows (multiple-instance assumption: every REJECT image holds at
+        least one true defect). ``keep_topk_per_image`` optionally caps survivors per image,
+        enabling broad ``residual_topk_per_image`` selection followed by specificity filtering.
+        ``scope`` selects which consumers see the filtered set: raw kNN banks, the learned
+        projection heads (fit + projected reference), or both. Projection heads benefit from
+        boundary REJECT rows as hard negatives, so ``raw`` is the default.
         """
+        scope = self.shared_residual_decontamination_scope
         summary: dict[str, object] = {
             "enabled": bool(self.shared_residual_decontamination_enable),
+            "scope": scope,
+            "radius_mode": self.shared_residual_decontamination_radius_mode,
+            "local_radius_scale": float(self.shared_residual_decontamination_local_radius_scale),
+            "min_keep_per_image": int(self.shared_residual_decontamination_min_keep_per_image),
+            "keep_topk_per_image": int(self.shared_residual_decontamination_keep_topk_per_image),
             "percentile": float(self.shared_residual_decontamination_percentile),
             "use_magnitude": bool(self.shared_residual_decontamination_use_magnitude),
             "min_accept_samples": int(self.shared_residual_decontamination_min_accept_samples),
             "accept_count": int(self.accept_dir_bank.shape[0]) if self.accept_dir_bank.ndim == 2 else 0,
             "reject_count_before": int(self.reject_dir_bank.shape[0]) if self.reject_dir_bank.ndim == 2 else 0,
         }
+        self._projection_reject_reference = None
+
+        def _skip(status: str) -> dict[str, object]:
+            summary.update(status=status, reject_count_after=summary["reject_count_before"], removed=0)
+            self.shared_residual_decontamination_last_summary = summary
+            return summary
 
         if not self.shared_residual_decontamination_enable:
-            summary.update(status="disabled", reject_count_after=summary["reject_count_before"], removed=0)
-            self.shared_residual_decontamination_last_summary = summary
-            return summary
+            return _skip("disabled")
         if self.accept_dir_bank.numel() == 0 or self.reject_dir_bank.numel() == 0:
-            summary.update(status="missing_bank", reject_count_after=summary["reject_count_before"], removed=0)
-            self.shared_residual_decontamination_last_summary = summary
-            return summary
+            return _skip("missing_bank")
 
-        thresholds = self._shared_residual_decontamination_thresholds()
-        if thresholds is None:
-            summary.update(
-                status="insufficient_accept_support",
-                reject_count_after=summary["reject_count_before"],
-                removed=0,
-            )
-            self.shared_residual_decontamination_last_summary = summary
+        support = self._shared_residual_decontamination_support()
+        if support is None:
             logger.warning(
                 "Shared-residual decontamination skipped: ACCEPT bank has insufficient stable support (%d rows; minimum=%d).",
                 summary["accept_count"],
                 self.shared_residual_decontamination_min_accept_samples,
             )
-            return summary
+            return _skip("insufficient_accept_support")
 
-        direction_cutoff, magnitude_cutoff = thresholds
-        shared = self._shared_reject_residual_mask(
-            self.reject_dir_bank,
-            self.reject_mag_bank,
-            direction_cutoff=direction_cutoff,
-            magnitude_cutoff=magnitude_cutoff,
-        )
-        keep = ~shared
         before = int(self.reject_dir_bank.shape[0])
-        removed = int(shared.sum().item())
+        shared, specificity = self._shared_reject_residual_scores(self.reject_dir_bank, self.reject_mag_bank, support)
+        keep = ~shared
 
-        self.reject_dir_bank = self._apply_keep_mask(self.reject_dir_bank, keep)
-        self.reject_mag_bank = self._apply_keep_mask(self.reject_mag_bank, keep)
-        if self.reject_xy_bank.numel() > 0:
-            self.reject_xy_bank = self._apply_keep_mask(self.reject_xy_bank, keep)
-        if self.reject_intermediate_dir_bank.numel() > 0:
-            self.reject_intermediate_dir_bank = self._apply_keep_mask(self.reject_intermediate_dir_bank, keep)
+        image_ids = self._reject_image_ids
+        per_image_stats: dict[str, int] = {}
+        if image_ids is not None and int(image_ids.shape[0]) == before:
+            image_ids = image_ids.to(shared.device)
+            rank = self._rank_within_groups(image_ids, specificity)
+            min_keep = self.shared_residual_decontamination_min_keep_per_image
+            restored = shared & (rank < min_keep)
+            keep = keep | restored
+            capped = torch.zeros_like(keep)
+            topk = self.shared_residual_decontamination_keep_topk_per_image
+            if topk > 0:
+                capped = keep & (rank >= topk)
+                keep = keep & (rank < topk)
+            n_images = int(torch.unique(image_ids).numel())
+            all_shared_images = 0
+            if n_images:
+                shared_per_image = torch.zeros(len(self.reject_image_types), device=shared.device, dtype=torch.long)
+                rows_per_image = torch.zeros_like(shared_per_image)
+                shared_per_image.index_add_(0, image_ids, shared.long())
+                rows_per_image.index_add_(0, image_ids, torch.ones_like(image_ids))
+                all_shared_images = int(((rows_per_image > 0) & (shared_per_image == rows_per_image)).sum().item())
+            per_image_stats = {
+                "reject_images_with_residuals": n_images,
+                "images_fully_shared": all_shared_images,
+                "rows_restored_by_min_keep": int(restored.sum().item()),
+                "rows_dropped_by_keep_topk": int(capped.sum().item()),
+            }
+        elif image_ids is None or int(image_ids.shape[0]) != before:
+            logger.warning("REJECT image provenance unavailable/misaligned; per-image protection disabled for decontamination.")
 
-        projection_before, projection_after = self._decontaminate_reject_projection_stores(
-            direction_cutoff=direction_cutoff,
-            magnitude_cutoff=magnitude_cutoff,
-        )
-        after = int(self.reject_dir_bank.shape[0])
+        per_type: dict[str, dict[str, int]] = {}
+        if image_ids is not None and int(image_ids.shape[0]) == before and self.reject_image_types:
+            type_names = sorted(set(self.reject_image_types))
+            type_lookup = {name: i for i, name in enumerate(type_names)}
+            image_type = torch.tensor([type_lookup[t] for t in self.reject_image_types], dtype=torch.long, device=image_ids.device)
+            row_type = image_type.index_select(0, image_ids)
+            for name, i in type_lookup.items():
+                in_type = row_type == i
+                per_type[name or "<root>"] = {
+                    "before": int(in_type.sum().item()),
+                    "after": int((in_type & keep).sum().item()),
+                }
+
+        removed = int((~keep).sum().item())
+        full = (self.reject_dir_bank, self.reject_mag_bank, self.reject_xy_bank, self.reject_intermediate_dir_bank)
+        filtered = tuple(self._apply_keep_mask(t, keep) for t in full)
+        filter_raw = scope in {"raw", "both"}
+        filter_projection = scope in {"projection", "both"}
+
+        if filter_raw:
+            self.reject_dir_bank, self.reject_mag_bank, self.reject_xy_bank, self.reject_intermediate_dir_bank = filtered
+            if self._reject_image_ids is not None and int(self._reject_image_ids.shape[0]) == before:
+                self._reject_image_ids = self._apply_keep_mask(self._reject_image_ids, keep)
+        if self.residual_projection_enable and filter_raw != filter_projection:
+            self._projection_reject_reference = filtered if filter_projection else full  # type: ignore[assignment]
+
+        projection_before, projection_after = 0, 0
+        if filter_projection:
+            projection_before, projection_after = self._filter_reject_projection_stores(keep)
+            if projection_before and projection_before != before:
+                raise RuntimeError(
+                    f"Projection-store rows ({projection_before}) differ from raw REJECT rows ({before}) before decontamination."
+                )
+
+        after = before - removed
         summary.update(
             status="ok",
-            direction_cutoff=float(direction_cutoff),
-            magnitude_cutoff=None if magnitude_cutoff is None else float(magnitude_cutoff),
+            direction_cutoff=float(support[0]),
+            magnitude_cutoff=None if support[1] is None else float(support[1]),
+            shared_before_protection=int(shared.sum().item()),
             reject_count_after=after,
+            raw_bank_count_after=int(self.reject_dir_bank.shape[0]),
             removed=removed,
             removed_fraction=(float(removed) / float(before)) if before > 0 else 0.0,
             projection_store_count_before=int(projection_before),
             projection_store_count_after=int(projection_after),
+            per_type=per_type,
+            **per_image_stats,
         )
         self.shared_residual_decontamination_last_summary = summary
 
         logger.info(
-            "Shared-residual decontamination: accept=%d reject=%d->%d removed=%d (%.2f%%) "
-            "direction_cutoff=%.6f magnitude_cutoff=%s percentile=%.1f",
+            "Shared-residual decontamination (scope=%s radius=%s): accept=%d reject=%d->%d removed=%d (%.2f%%) "
+            "direction_cutoff=%.6f magnitude_cutoff=%s per_image=%s",
+            scope,
+            self.shared_residual_decontamination_radius_mode,
             summary["accept_count"],
             before,
             after,
             removed,
             100.0 * float(summary["removed_fraction"]),
-            direction_cutoff,
-            "disabled" if magnitude_cutoff is None else f"{magnitude_cutoff:.6f}",
-            self.shared_residual_decontamination_percentile,
+            support[0],
+            "disabled" if support[1] is None else f"{support[1]:.6f}",
+            per_image_stats,
         )
         if after == 0 and before > 0:
             logger.warning(
                 "Shared-residual decontamination removed every REJECT residual. "
-                "REJECT-specific tolerance/projection evidence will be unavailable; "
-                "the stock anomaly score remains active."
+                "Filtered REJECT evidence will be unavailable; the stock anomaly score remains active."
             )
-        if projection_before:
-            # With projection enabled every raw REJECT residual has a matching
-            # projection-store row. A mismatch is an alignment error, not a benign
-            # condition: continuing would train the projection on a different
-            # reference population than runtime raw-bank scoring.
-            if projection_before != before:
-                raise RuntimeError(
-                    "Shared-residual projection-store count before filtering "
-                    f"({projection_before}) differs from raw reject bank ({before})."
-                )
-            if projection_after != after:
-                raise RuntimeError(
-                    "Shared-residual projection-store count after filtering "
-                    f"({projection_after}) differs from filtered reject bank ({after})."
-                )
         return summary
 
     def finalize_residual_banks(self) -> None:
@@ -1550,6 +1650,19 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             logger.info("Reject residual bank: %s", tuple(self.reject_dir_bank.shape))
         else:
             logger.warning("No reject-defect residuals collected.")
+
+        self._reject_image_ids = None
+        if self.reject_image_id_store:
+            image_ids = torch.cat(self.reject_image_id_store, dim=0).to(target_device)
+            self.reject_image_id_store.clear()
+            if int(image_ids.shape[0]) == int(self.reject_dir_bank.shape[0]):
+                self._reject_image_ids = image_ids
+            else:
+                logger.warning(
+                    "REJECT image-id alignment mismatch (%d ids vs %d rows); per-image decontamination protection disabled.",
+                    int(image_ids.shape[0]),
+                    int(self.reject_dir_bank.shape[0]),
+                )
 
         def _finalize_optional_store(
             store: list[torch.Tensor],
@@ -1601,6 +1714,10 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         # Both banks are now materialized and aligned. Remove REJECT residuals that
         # are already well represented by ACCEPT before fitting PCA/projection heads.
         self._decontaminate_shared_reject_residuals()
+        # Provenance is fit-time only; reset so a later collection pass starts clean.
+        self.reject_image_types = []
+        self._reject_image_ids = None
+        self._reject_row_count = 0
 
         if self.scoring_mode == "pca":
             self.accept_pca_basis, self.accept_pca_mean = self._fit_pca(
@@ -1721,8 +1838,9 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         parts: list[torch.Tensor] = []
         if self.accept_mag_bank.numel() > 0:
             parts.append(self.accept_mag_bank.detach().to(fit_device, torch.float32))
-        if self.reject_mag_bank.numel() > 0:
-            parts.append(self.reject_mag_bank.detach().to(fit_device, torch.float32))
+        projection_reject_mags = self._projection_reject_tensors()[1]
+        if projection_reject_mags.numel() > 0:
+            parts.append(projection_reject_mags.detach().to(fit_device, torch.float32))
         if not parts:
             self.residual_projection_magnitude_mean = torch.tensor(0.0, device=self.memory_bank.device, dtype=torch.float32)
             self.residual_projection_magnitude_std = torch.tensor(1.0, device=self.memory_bank.device, dtype=torch.float32)
@@ -1824,6 +1942,7 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
 
     def _refresh_projected_banks(self) -> None:
         device = self.memory_bank.device
+        projection_reject = self._projection_reject_tensors()
         with torch.no_grad():
             if self.residual_projection_direction_weight.numel() > 0:
                 self.accept_direction_projected_bank = self._projection_encode_head(
@@ -1835,10 +1954,9 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                     weight=self.residual_projection_direction_weight,
                 )
                 self.reject_direction_projected_bank = self._projection_encode_head(
-                    self.reject_dir_bank,
-                    self.reject_mag_bank,
-                    relative_xy=self.reject_xy_bank,
-                    intermediate_dirs=self.reject_intermediate_dir_bank,
+                    *projection_reject[:2],
+                    relative_xy=projection_reject[2],
+                    intermediate_dirs=projection_reject[3],
                     include_magnitude=False,
                     weight=self.residual_projection_direction_weight,
                 )
@@ -1856,10 +1974,9 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                     weight=self.residual_projection_magnitude_weight,
                 )
                 self.reject_magnitude_projected_bank = self._projection_encode_head(
-                    self.reject_dir_bank,
-                    self.reject_mag_bank,
-                    relative_xy=self.reject_xy_bank,
-                    intermediate_dirs=self.reject_intermediate_dir_bank,
+                    *projection_reject[:2],
+                    relative_xy=projection_reject[2],
+                    intermediate_dirs=projection_reject[3],
                     include_magnitude=True,
                     weight=self.residual_projection_magnitude_weight,
                 )
@@ -1899,13 +2016,14 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         model_device = self.accept_dir_bank.device
         device = torch.device("cpu") if self.residual_projection_fit_device == "cpu" else model_device
         accept_dirs = self.accept_dir_bank.detach().to(device=device, dtype=torch.float32).clone()
-        reject_dirs = self.reject_dir_bank.detach().to(device=device, dtype=torch.float32).clone()
+        ref_reject_dirs, ref_reject_mags, ref_reject_xy, ref_reject_intermediate = self._projection_reject_tensors()
+        reject_dirs = ref_reject_dirs.detach().to(device=device, dtype=torch.float32).clone()
         accept_mags = self.accept_mag_bank.detach().to(device=device, dtype=torch.float32).clone()
-        reject_mags = self.reject_mag_bank.detach().to(device=device, dtype=torch.float32).clone()
+        reject_mags = ref_reject_mags.detach().to(device=device, dtype=torch.float32).clone()
         accept_xy = self.accept_xy_bank.detach().to(device=device, dtype=torch.float32).clone()
-        reject_xy = self.reject_xy_bank.detach().to(device=device, dtype=torch.float32).clone()
+        reject_xy = ref_reject_xy.detach().to(device=device, dtype=torch.float32).clone()
         accept_intermediate = self.accept_intermediate_dir_bank.detach().to(device=device, dtype=torch.float32).clone()
-        reject_intermediate = self.reject_intermediate_dir_bank.detach().to(device=device, dtype=torch.float32).clone()
+        reject_intermediate = ref_reject_intermediate.detach().to(device=device, dtype=torch.float32).clone()
         accept_source = self._projection_features(
             accept_dirs, accept_mags, relative_xy=accept_xy, intermediate_dirs=accept_intermediate, include_magnitude=include_magnitude
         )
@@ -2076,9 +2194,11 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
 
     def _fit_residual_projection_with_grad(self) -> dict[str, object]:
         if not self.residual_projection_enable:
+            self._clear_projection_fit_state()
             return {"status": "disabled"}
-        if self.accept_dir_bank.numel() == 0 or self.reject_dir_bank.numel() == 0:
+        if self.accept_dir_bank.numel() == 0 or self._projection_reject_tensors()[0].numel() == 0:
             logger.warning("Residual projection skipped because ACCEPT/REJECT banks are empty.")
+            self._clear_projection_fit_state()
             return {"status": "missing_banks"}
 
         self._fit_projection_magnitude_stats()
@@ -2100,10 +2220,7 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         with torch.no_grad():
             self._refresh_projected_banks()
 
-        self.reject_projection_store.clear()
-        self.reject_projection_magnitude_store.clear()
-        self.reject_projection_xy_store.clear()
-        self.reject_projection_intermediate_store.clear()
+        self._clear_projection_fit_state()
         return {
             "status": "ok",
             "residual_projection_mode": self.residual_projection_mode,
@@ -2355,6 +2472,7 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         cropped_h = h - crop_h
         cropped_w = w - crop_w
 
+        # Same crop as center_crop_to_patch_multiple (used for defect collection); offsets are kept to pad maps back.
         if crop_h > 0 or crop_w > 0:
             input_tensor = input_tensor[:, :, pad_top : h - pad_bottom, pad_left : w - pad_right]
 
@@ -3116,6 +3234,27 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         assert isinstance(result, tuple)
         return result
 
+    def stock_compatible_inference(self, *, include_patch_class: bool = True) -> bool:
+        """True when inference output equals stock AnomalyDINO, so delegation is lossless."""
+        if self.detector_only:
+            return True
+
+        def _is_zero(value: torch.Tensor) -> bool:
+            return float(value.detach().float().cpu()) == 0.0
+
+        projected_boost_off = not bool(getattr(self, "projected_reject_boost_enable", False)) or (
+            _is_zero(self.direction_projected_reject_boost_lambda) and _is_zero(self.magnitude_projected_reject_boost_lambda)
+        )
+        return bool(
+            self.strict_stock_when_damping_one
+            and (not include_patch_class or not self.emit_patch_class)
+            and not self.image_accept_enable
+            and not bool(getattr(self, "projected_image_accept_enable", False))
+            and (not self.image_reject_boost_enable or _is_zero(self.image_reject_boost_lambda))
+            and projected_boost_off
+            and float(self.accept_damping.detach().float().cpu()) == 1.0
+        )
+
     def forward(self, input_tensor: torch.Tensor) -> torch.Tensor | InferenceBatch | tuple:
         if self.training:
             result = super().forward(input_tensor)
@@ -3124,14 +3263,7 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             self._apply_streaming_normal_bank_cap()
             return result
 
-        if self.detector_only or (
-            self.strict_stock_when_damping_one
-            and not self.emit_patch_class
-            and not self.image_accept_enable
-            and not bool(getattr(self, "projected_image_accept_enable", False))
-            and (not self.image_reject_boost_enable or float(self.image_reject_boost_lambda.detach().float().cpu()) == 0.0)
-            and float(self.accept_damping.detach().float().cpu()) == 1.0
-        ):
+        if self.stock_compatible_inference():
             return super().forward(input_tensor)
 
         if self.emit_patch_class:
