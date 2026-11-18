@@ -1191,17 +1191,12 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                         rows.append(row)
         return rows
 
-    _ACCEPT_EVIDENCE_KEYS = (
-        "top_mean_accept_advantage",
-        "top_mean_direction_projected_accept_advantage",
-        "top_mean_magnitude_projected_accept_advantage",
-    )
-
     def _calibrate_survivor_gate(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Fit the survivor threshold on ACCEPTABLE calibration rows; return rows with gate-blocked ACCEPT evidence removed.
+        """Fit the survivor threshold on ACCEPTABLE calibration rows; return ``rows`` unchanged.
 
-        Blocked rows can never be image-accepted at inference, so the ACCEPT rules must not count them
-        against the reject false-accept budget (or as acceptable coverage).
+        The gate is an additional veto on top of the ACCEPT rules, which are still fit on all rows. Dropping
+        gate-blocked rejects from the false-accept budget loosens the ACCEPT thresholds and admits low-survivor
+        rejects, so the gate must not relax the rules it guards.
         """
         if not bool(getattr(self.model, "image_accept_survivor_gate_enable", False)):
             return rows
@@ -1216,17 +1211,12 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             threshold = float(np.quantile(acc_scores, self.image_accept_survivor_quantile))
         self.model.image_accept_survivor_threshold.fill_(threshold)
 
-        masked: list[dict[str, Any]] = []
         blocked = {"good": 0, "acceptable": 0, "reject": 0}
         for row in rows:
             score = row.get("survivor_score")
             if score is not None and float(score) > threshold:
-                row = dict(row)
-                for key in self._ACCEPT_EVIDENCE_KEYS:
-                    row[key] = None
                 source = str(row.get("source"))
                 blocked[source] = blocked.get(source, 0) + 1
-            masked.append(row)
 
         counts = {s: int(sum(r.get("source") == s for r in rows)) for s in blocked}
         self.survivor_gate_calibration = {
@@ -1248,7 +1238,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             blocked["good"],
             counts["good"],
         )
-        return masked
+        return rows
 
     def _run_joint_image_accept_calibration(self) -> None:
         """Jointly calibrate raw and projected whole-image ACCEPT thresholds.
