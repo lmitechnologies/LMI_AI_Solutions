@@ -87,7 +87,10 @@ class ADBase(ABC):
 
     @staticmethod
     def _normalize_score_batch(scores, expected_batch: int) -> torch.Tensor | None:
-        """Validate native scores and aggregate tiled scores to one value per image."""
+        """Validate native scores and aggregate tiled scores to one value per image.
+
+        Images with any non-finite native score are returned as NaN so callers can fall back per image.
+        """
         if scores is None:
             return None
         if not isinstance(scores, torch.Tensor) or scores.dtype == torch.bool or not scores.is_floating_point():
@@ -95,9 +98,8 @@ class ADBase(ABC):
         if scores.numel() == 0 or scores.numel() % expected_batch:
             return None
         scores = scores.reshape(expected_batch, -1)
-        if not torch.isfinite(scores).all():
-            return None
-        return scores.amax(dim=1)
+        finite = torch.isfinite(scores).all(dim=1)
+        return torch.where(finite, scores.amax(dim=1), torch.full_like(scores[:, 0], float("nan")))
 
     @staticmethod
     def _map_max_scores(output: torch.Tensor) -> torch.Tensor:
@@ -114,11 +116,19 @@ class ADBase(ABC):
         else:
             output = self.forward(input_batch)
             native_scores = None
+        if output is None:
+            raise RuntimeError(f"forward() returned None for a chunk of {len(images)} image(s)")
         maps = self.postprocess(output, return_numpy=return_numpy)
         if not return_scores:
             return maps
         scores = self._normalize_score_batch(native_scores, len(images))
-        scores = scores if scores is not None else self._map_max_scores(output)
+        if scores is None:
+            scores = self._map_max_scores(output)
+        else:
+            invalid = ~torch.isfinite(scores)
+            if invalid.any():
+                fallback = self._map_max_scores(output).to(device=scores.device, dtype=scores.dtype)
+                scores = torch.where(invalid, fallback, scores)
         if return_numpy:
             return maps, [float(score) for score in scores.cpu()]
         return maps, [scores[i] for i in range(scores.shape[0])]
