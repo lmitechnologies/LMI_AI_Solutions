@@ -261,6 +261,10 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         # v8.4: calibrate raw + projected whole-image ACCEPT thresholds jointly
         # against one shared reject false-accept budget.
         joint_image_accept_calibrate: bool = True,
+        # Survivor gate: block whole-image ACCEPT when anomaly remains after benign patches are masked.
+        # Threshold = this quantile of calibration ACCEPTABLE survivor scores.
+        image_accept_survivor_gate_enable: bool = False,
+        image_accept_survivor_quantile: float = 0.99,
         # calibrated continuous REJECT evidence (v5)
         image_reject_boost_enable: bool = True,
         image_reject_boost_advantage_threshold: float = 0.0,
@@ -452,6 +456,10 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             raise ValueError("projected_image_accept_safety_margin must be >= 0")
         self.projected_image_accept_min_threshold = float(projected_image_accept_min_threshold)
         self.joint_image_accept_calibrate = bool(joint_image_accept_calibrate)
+        self.image_accept_survivor_quantile = float(image_accept_survivor_quantile)
+        if not 0.0 < self.image_accept_survivor_quantile <= 1.0:
+            raise ValueError("image_accept_survivor_quantile must be in (0, 1]")
+        self.survivor_gate_calibration: dict[str, Any] = {"status": "not_run"}
 
         self.image_reject_boost_calibrate = bool(image_reject_boost_calibrate)
         self.image_reject_boost_target_precision = float(image_reject_boost_target_precision)
@@ -554,6 +562,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             shared_residual_decontamination_local_radius_scale=shared_residual_decontamination_local_radius_scale,
             shared_residual_decontamination_min_keep_per_image=shared_residual_decontamination_min_keep_per_image,
             shared_residual_decontamination_keep_topk_per_image=shared_residual_decontamination_keep_topk_per_image,
+            image_accept_survivor_gate_enable=image_accept_survivor_gate_enable,
             t_normal=t_normal,
             t_known=t_known,
             t_accept_known=t_accept_known,
@@ -1182,6 +1191,65 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                         rows.append(row)
         return rows
 
+    _ACCEPT_EVIDENCE_KEYS = (
+        "top_mean_accept_advantage",
+        "top_mean_direction_projected_accept_advantage",
+        "top_mean_magnitude_projected_accept_advantage",
+    )
+
+    def _calibrate_survivor_gate(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fit the survivor threshold on ACCEPTABLE calibration rows; return rows with gate-blocked ACCEPT evidence removed.
+
+        Blocked rows can never be image-accepted at inference, so the ACCEPT rules must not count them
+        against the reject false-accept budget (or as acceptable coverage).
+        """
+        if not bool(getattr(self.model, "image_accept_survivor_gate_enable", False)):
+            return rows
+        acc_scores = np.asarray(
+            [float(r["survivor_score"]) for r in rows if r.get("source") == "acceptable" and r.get("survivor_score") is not None],
+            dtype=np.float64,
+        )
+        if acc_scores.size == 0:
+            logger.warning("Survivor gate: no ACCEPTABLE calibration survivor scores; gate disabled by an infinite threshold.")
+            threshold = float("inf")
+        else:
+            threshold = float(np.quantile(acc_scores, self.image_accept_survivor_quantile))
+        self.model.image_accept_survivor_threshold.fill_(threshold)
+
+        masked: list[dict[str, Any]] = []
+        blocked = {"good": 0, "acceptable": 0, "reject": 0}
+        for row in rows:
+            score = row.get("survivor_score")
+            if score is not None and float(score) > threshold:
+                row = dict(row)
+                for key in self._ACCEPT_EVIDENCE_KEYS:
+                    row[key] = None
+                source = str(row.get("source"))
+                blocked[source] = blocked.get(source, 0) + 1
+            masked.append(row)
+
+        counts = {s: int(sum(r.get("source") == s for r in rows)) for s in blocked}
+        self.survivor_gate_calibration = {
+            "threshold": threshold,
+            "quantile": float(self.image_accept_survivor_quantile),
+            "acceptable_score_count": int(acc_scores.size),
+            "blocked": blocked,
+            "counts": counts,
+        }
+        logger.info(
+            "SURVIVOR-GATE-CALIBRATION threshold=%.6f (q=%.4f of %d acceptable) blocked: acceptable=%d/%d reject=%d/%d good=%d/%d",
+            threshold,
+            self.image_accept_survivor_quantile,
+            acc_scores.size,
+            blocked["acceptable"],
+            counts["acceptable"],
+            blocked["reject"],
+            counts["reject"],
+            blocked["good"],
+            counts["good"],
+        )
+        return masked
+
     def _run_joint_image_accept_calibration(self) -> None:
         """Jointly calibrate raw and projected whole-image ACCEPT thresholds.
 
@@ -1253,7 +1321,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             float(self.projected_image_accept_max_reject_false_accept_rate),
         )
         calibration = _calibrate_joint_image_accept_rule(
-            rows,
+            self._calibrate_survivor_gate(rows),
             mode=mode,
             max_combined_reject_false_accept_rate=union_budget,
             raw_safety_margin=self.image_accept_safety_margin,
@@ -1406,7 +1474,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             return
 
         calibration = _calibrate_image_accept_rule(
-            rows,
+            self._calibrate_survivor_gate(rows),
             max_reject_false_accept_rate=self.image_accept_max_reject_false_accept_rate,
             safety_margin=self.image_accept_safety_margin,
             min_threshold=self.image_accept_min_threshold,
@@ -1499,7 +1567,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             return
 
         calibration = _calibrate_projected_image_accept_rule(
-            rows,
+            self._calibrate_survivor_gate(rows),
             mode=mode,
             max_combined_reject_false_accept_rate=self.projected_image_accept_max_reject_false_accept_rate,
             safety_margin=self.projected_image_accept_safety_margin,
@@ -2415,6 +2483,12 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                 ),
                 "image_reject_veto_enable": bool(self.model.image_reject_veto_enable),
                 "image_reject_veto_threshold": float(self.model.image_reject_veto_threshold.detach().float().cpu()),
+                "image_accept_survivor_gate_enable": bool(getattr(self.model, "image_accept_survivor_gate_enable", False)),
+                "image_accept_survivor_threshold": float(
+                    getattr(self.model, "image_accept_survivor_threshold", torch.tensor(float("inf"))).detach().float().cpu()
+                ),
+                "image_accept_survivor_quantile": float(self.image_accept_survivor_quantile),
+                "survivor_gate_calibration": dict(self.survivor_gate_calibration),
                 "image_reject_boost_enable": bool(self.model.image_reject_boost_enable),
                 "image_reject_boost_advantage_threshold": float(self.model.image_reject_boost_advantage_threshold.detach().float().cpu()),
                 "image_reject_boost_lambda": float(self.model.image_reject_boost_lambda.detach().float().cpu()),
@@ -2531,6 +2605,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                 if source_rows
                 else 0.0,
                 "images_projected_image_accepted": int(sum((r.get("projected_image_accept_applied") or 0) > 0 for r in source_rows)),
+                "images_survivor_gate_blocked": int(sum((r.get("survivor_gate_blocked") or 0) > 0 for r in source_rows)),
                 "images_reject_boosted": int(sum((r.get("image_reject_boost_applied") or 0) > 0 for r in source_rows)),
                 "reject_boost_rate": float(np.mean([(r.get("image_reject_boost_applied") or 0) > 0 for r in source_rows]))
                 if source_rows

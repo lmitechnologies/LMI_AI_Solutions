@@ -52,6 +52,12 @@ model:
     image_accept_safety_margin: 0.01
     image_accept_min_threshold: 0.0
 
+    # Survivor gate: mask benign (ACCEPT-like) patches over the whole grid; if the
+    # remaining top-1% anomaly exceeds this quantile of calibration ACCEPTABLE images,
+    # whole-image ACCEPT is blocked (acceptable + true defect in one image).
+    image_accept_survivor_gate_enable: false
+    image_accept_survivor_quantile: 0.99
+
     # v5 calibrated continuous REJECT evidence.
     # boost = lambda * max(A0 - top_mean_accept_advantage, 0)
     # The calibration grid chooses A0 and lambda to maximize recall while

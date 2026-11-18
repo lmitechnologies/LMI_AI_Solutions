@@ -66,6 +66,8 @@ STANDARD_DEFAULTS: dict[str, Any] = {
     "projected_image_accept_safety_margin": 0.01,
     "projected_image_accept_min_threshold": 0.0,
     "joint_image_accept_calibrate": True,
+    "image_accept_survivor_gate_enable": False,
+    "image_accept_survivor_quantile": 0.99,
     "image_reject_boost_enable": True,
     "image_reject_boost_advantage_threshold": 0.0,
     "image_reject_boost_lambda": 0.0,

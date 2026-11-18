@@ -236,6 +236,10 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         shared_residual_decontamination_local_radius_scale: float = 1.0,
         shared_residual_decontamination_min_keep_per_image: int = 1,
         shared_residual_decontamination_keep_topk_per_image: int = 0,
+        # Survivor gate (see _tolerance_forward): whole-image ACCEPT is blocked when
+        # anomaly remains after benign (ACCEPT-like) patches are masked out.
+        image_accept_survivor_gate_enable: bool = False,
+        image_accept_survivor_threshold: float = float("inf"),
     ) -> None:
         super().__init__(
             num_neighbours=num_neighbours,
@@ -379,6 +383,8 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         )
         self.image_reject_veto_enable = bool(image_reject_veto_enable)
         self.register_buffer("image_reject_veto_threshold", torch.tensor(float(image_reject_veto_threshold)))
+        self.image_accept_survivor_gate_enable = bool(image_accept_survivor_gate_enable)
+        self.register_buffer("image_accept_survivor_threshold", torch.tensor(float(image_accept_survivor_threshold)))
         self.image_reject_boost_enable = bool(image_reject_boost_enable)
         self.register_buffer(
             "image_reject_boost_advantage_threshold",
@@ -1817,6 +1823,10 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             unexpected_keys,
             error_msgs,
         )
+        survivor_key = prefix + "image_accept_survivor_threshold"
+        if survivor_key not in state_dict and survivor_key in missing_keys:
+            # Pre-survivor-gate checkpoints: keep the constructor threshold.
+            missing_keys.remove(survivor_key)
         if not has_persisted_mode:
             # ``super`` records the new buffer as missing in strict mode. Remove
             # only this compatibility key; all other strict-load diagnostics stay.
@@ -2866,6 +2876,47 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             # Intentionally DO NOT mask this by image_reject_veto. The projected
             # evidence is the independent fallback that may override the raw veto.
 
+        # Survivor gate. Whole-image ACCEPT is judged on the top-1% patches, which an
+        # acceptable feature (e.g. string) can occupy while a co-occurring defect sits
+        # lower in the ranking. Mask every benign patch over the WHOLE grid and score
+        # what survives; if that exceeds what clean ACCEPTABLE images leave behind,
+        # whole-image ACCEPT is blocked and only per-patch forgiveness applies.
+        # A patch is benign by raw local ACCEPT strength or by per-patch projected
+        # ACCEPT advantage > 0 (fixed boundary, so it does not depend on the image
+        # threshold that is calibrated after this score is collected).
+        survivor_gate_enabled = bool(getattr(self, "image_accept_survivor_gate_enable", False))
+        survivor_score = torch.full((b,), float("nan"), device=device, dtype=torch.float32)
+        survivor_blocked = torch.zeros((b,), dtype=torch.bool, device=device)
+        if survivor_gate_enabled or return_diagnostics:
+            benign_strength = accept_strength_full
+            if projected_image_accept_enabled:
+                direction_patch_adv = direction_projected_dd_full - direction_projected_da_full
+                magnitude_patch_adv = magnitude_projected_dd_full - magnitude_projected_da_full
+                if self.residual_projection_mode == "direction":
+                    projected_patch_adv = direction_patch_adv
+                elif self.residual_projection_mode == "magnitude":
+                    projected_patch_adv = magnitude_patch_adv
+                else:
+                    projected_patch_adv = torch.minimum(direction_patch_adv, magnitude_patch_adv)
+                patch_transition_width = torch.as_tensor(ACCEPT_DECISION_TRANSITION_WIDTH, device=device, dtype=torch.float32)
+                projected_patch_strength = torch.where(
+                    torch.isfinite(projected_patch_adv),
+                    torch.clamp(projected_patch_adv / patch_transition_width, min=0.0, max=1.0),
+                    torch.zeros_like(projected_patch_adv),
+                )
+                benign_strength = torch.maximum(benign_strength, projected_patch_strength)
+            survivor_full = base_full.float() * (1.0 - benign_strength)
+            survivor_score = self.mean_top1p(survivor_full).reshape(b).float()
+        if survivor_gate_enabled:
+            survivor_threshold32 = self.image_accept_survivor_threshold.to(device=device, dtype=torch.float32)
+            survivor_blocked = torch.isfinite(survivor_score) & (survivor_score > survivor_threshold32)
+            raw_image_accept_strength = torch.where(
+                survivor_blocked, torch.zeros_like(raw_image_accept_strength), raw_image_accept_strength
+            )
+            projected_image_accept_strength = torch.where(
+                survivor_blocked, torch.zeros_like(projected_image_accept_strength), projected_image_accept_strength
+            )
+
         raw_image_accept = raw_image_accept_strength > 0.0
         projected_image_accept = projected_image_accept_strength > 0.0
         image_accept_strength = torch.maximum(raw_image_accept_strength, projected_image_accept_strength)
@@ -3086,6 +3137,8 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                 device=device,
             ),
             "accept_decision_transition_width": torch.full((b,), ACCEPT_DECISION_TRANSITION_WIDTH, device=device, dtype=torch.float32),
+            "survivor_score": survivor_score.float(),
+            "survivor_gate_blocked": survivor_blocked.float(),
             "top_mean_local_accept_strength": torch.gather(accept_strength_full, 1, top_idx).mean(dim=1).float(),
             "image_reject_boost_applied": reject_boost_applied.float(),
             "image_reject_boost_evidence": reject_boost_evidence.float(),
