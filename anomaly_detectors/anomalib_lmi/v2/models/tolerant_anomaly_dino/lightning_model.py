@@ -29,6 +29,9 @@ from .torch_model import TolerantAnomalyDINOModel
 
 logger = logging.getLogger(__name__)
 
+# Test-split recall reported at these negative (good + acceptable) false-positive budgets.
+_DIAGNOSTIC_MAX_FALSE_POSITIVES = (0, 1, 2)
+
 
 class TADPostProcessor(PostProcessor):
     """Anomalib-compatible post-processor that returns raw score and map by default.
@@ -2627,6 +2630,8 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             for target in self.diagnostic_target_precisions:
                 key = f"precision_{target:.4f}".rstrip("0").rstrip(".")
                 summary["operating_points"][name][key] = _target_precision_operating_point(labels, scores, target)
+            for max_fp in _DIAGNOSTIC_MAX_FALSE_POSITIVES:
+                summary["operating_points"][name][f"max_fp_{max_fp}"] = _recall_at_max_false_positives(labels, scores, max_fp)
 
         base_best_f1_threshold = float(summary["operating_points"]["base"]["best_f1"]["threshold"])
         summary["same_threshold_effects"]["base_best_f1_patch"] = _same_threshold_effect(
@@ -2745,8 +2750,9 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             }
             for stage_name, scores in stage_scores.items():
                 stage_ops: dict[str, Any] = {}
-                for target in self.diagnostic_target_precisions:
-                    key = f"precision_{target:.4f}".rstrip("0").rstrip(".")
+                op_keys = [f"precision_{target:.4f}".rstrip("0").rstrip(".") for target in self.diagnostic_target_precisions]
+                op_keys += [f"max_fp_{max_fp}" for max_fp in _DIAGNOSTIC_MAX_FALSE_POSITIVES]
+                for key in op_keys:
                     op = summary["operating_points"][stage_name][key]
                     threshold = op.get("threshold")
                     if threshold is None:
@@ -2850,6 +2856,15 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                         op["confusion_matrix"]["FP"],
                         op["confusion_matrix"]["TP"],
                     )
+            logger.info(
+                "DIAGNOSTICS %s recall@maxFP: %s",
+                model_name,
+                " ".join(
+                    f"FP<={op['max_fp']}:R={op['recall']:.4f}(TP={op['confusion_matrix']['TP']})"
+                    for key, op in ops.items()
+                    if key.startswith("max_fp_")
+                ),
+            )
 
         effect = summary["same_threshold_effects"]["base_best_f1_final"]
         logger.info(
@@ -4102,6 +4117,26 @@ def _target_precision_operating_point(
     empty = _metrics_at_threshold(labels, scores, float("inf"))
     empty["threshold"] = None
     return {"met": False, "target_precision": float(target_precision), **empty}
+
+
+def _recall_at_max_false_positives(labels: np.ndarray, scores: np.ndarray, max_fp: int) -> dict[str, Any]:
+    """Best recall with at most ``max_fp`` negatives at or above the threshold.
+
+    Unlike high target precisions on a small test split, this does not collapse onto the single top negative.
+    """
+    labels = np.asarray(labels).astype(bool)
+    scores = np.asarray(scores, dtype=np.float64)
+    negatives = np.sort(scores[~labels])[::-1]
+    if negatives.size <= max_fp:
+        eligible = scores
+    else:
+        eligible = scores[scores > negatives[max_fp]]
+    if eligible.size == 0:
+        metrics = _metrics_at_threshold(labels, scores, float("inf"))
+        metrics["threshold"] = None
+    else:
+        metrics = _metrics_at_threshold(labels, scores, float(np.min(eligible)))
+    return {"max_fp": int(max_fp), **metrics}
 
 
 def _same_threshold_effect(
