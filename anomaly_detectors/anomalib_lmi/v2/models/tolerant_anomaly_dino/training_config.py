@@ -12,6 +12,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Iterable
@@ -132,6 +133,7 @@ DATA_KEYS = {
     "postprocessor_val_ratio",
     "stratify_acceptable",
     "stratify_reject",
+    "normal_only_holdout",
 }
 
 # If these are already supplied in model.params the caller is intentionally using
@@ -226,6 +228,24 @@ def _iter_images(root: Path, extensions: tuple[str, ...]) -> list[Path]:
         (path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in extensions),
         key=lambda path: path.as_posix(),
     )
+
+
+def _exclude_nested_groups(source_roots: dict[str, Path], source_images: dict[str, list[Path]]) -> dict[str, list[Path]]:
+    """Drop images that belong to another group's root nested inside this group's root (e.g. ``normal_dir: ./``)."""
+    # absolute() rather than resolve(): rglob paths share their root's prefix, while symlinked images may resolve elsewhere.
+    resolved = {group: Path(os.path.normpath(path.absolute())) for group, path in source_roots.items()}
+    result: dict[str, list[Path]] = {}
+    for group, images in source_images.items():
+        nested = [
+            other_root
+            for other, other_root in resolved.items()
+            if other != group and other_root != resolved[group] and other_root.is_relative_to(resolved[group])
+        ]
+        kept = [path for path in images if not any(Path(os.path.normpath(path.absolute())).is_relative_to(root) for root in nested)]
+        if len(kept) != len(images):
+            logger.info("TAD: excluded %d %s images located under another group's directory.", len(images) - len(kept), group)
+        result[group] = kept
+    return result
 
 
 def _stable_order(paths: Iterable[Path], *, root: Path, seed: int, salt: str) -> list[Path]:
@@ -410,6 +430,7 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
 
     extensions = _normalize_extensions(data_cfg.get("extensions"))
     source_images = {group: _iter_images(path, extensions) for group, path in source_roots.items()}
+    source_images = _exclude_nested_groups(source_roots, source_images)
     if not source_images["good"]:
         raise RuntimeError(f"TolerantAnomalyDINO requires normal images; none found in {source_roots['good']}")
 
@@ -425,13 +446,23 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
         raise ValueError("data.val_split_ratio must be in [0, 1]")
     calibration_fraction = 0.0 if val_mode == "none" else val_ratio
 
+    # Without ACCEPTABLE/REJECT data a GOOD holdout only feeds the quantile fallback, so keep all GOOD for the bank by default.
+    normal_only_holdout = bool(data_cfg.get("normal_only_holdout", False))
+    good_test_ratio = test_ratio
+    if not source_images["acceptable"] and not source_images["reject"] and not normal_only_holdout:
+        good_test_ratio = 0.0
+        logger.warning(
+            "TAD normal-only data: all GOOD images used as reference; no calibration/test holdout and no "
+            "recommended_thresholds.json. Set data.normal_only_holdout=true to hold out GOOD images."
+        )
+
     splits = {
         "good": _split_group(
             source_roots["good"],
             source_images["good"],
             group="good",
             seed=seed,
-            test_ratio=test_ratio,
+            test_ratio=good_test_ratio,
             calibration_fraction_of_holdout=calibration_fraction,
             stratify=False,
         ),
@@ -588,6 +619,7 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
             "test_split_ratio": test_ratio,
             "val_split_mode": val_mode,
             "val_split_ratio": val_ratio,
+            "normal_only_holdout": normal_only_holdout,
         },
         "reference_augmentation": {
             "enabled": bool(params.get("defect_augmentations")),
