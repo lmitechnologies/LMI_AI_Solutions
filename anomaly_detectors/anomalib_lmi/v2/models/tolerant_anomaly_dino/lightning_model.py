@@ -543,6 +543,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         self._pending_deployment_threshold_payload: dict[str, Any] | None = None
         self._pending_deployment_labels: np.ndarray | None = None
         self._pending_deployment_raw_scores: np.ndarray | None = None
+        self._pending_deployment_raw_map_max: np.ndarray | None = None
 
         self.model = TolerantAnomalyDINOModel(
             encoder_name=encoder_name,
@@ -1155,13 +1156,19 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                 )
                 for batch_imgs, batch_paths in loader:
                     batch_imgs = batch_imgs.to(self.device, dtype=self.model.memory_bank.dtype)
-                    _, diag = self.model.forward_with_diagnostics(
+                    predictions, diag = self.model.forward_with_diagnostics(
                         batch_imgs,
                         apply_image_accept=apply_image_accept,
                         apply_reject_boost=apply_reject_boost,
                         apply_projected_reject_boost=apply_projected_reject_boost,
                     )
                     diag_cpu = {k: v.detach().float().cpu().numpy() for k, v in diag.items()}
+                    anomaly_map = getattr(predictions, "anomaly_map", None)
+                    if isinstance(anomaly_map, torch.Tensor) and "anomaly_map_max" not in diag_cpu:
+                        # Raw-domain per-image map max: the score map-max consumers (e.g. GoFactory) threshold on.
+                        diag_cpu["anomaly_map_max"] = (
+                            torch.amax(anomaly_map.reshape(anomaly_map.shape[0], -1), dim=1).detach().float().cpu().numpy()
+                        )
                     for i, image_path in enumerate(batch_paths):
                         row: dict[str, Any] = {
                             "source": source,
@@ -2007,6 +2014,9 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
 
         labels = np.asarray([int(r["label"]) for r in rows], dtype=np.int64)
         scores = np.asarray([float(r["final_pred_score"]) for r in rows], dtype=np.float64)
+        map_max = np.asarray(
+            [np.nan if r.get("anomaly_map_max") is None else float(r["anomaly_map_max"]) for r in rows], dtype=np.float64
+        )
         finite = np.isfinite(scores)
         if not np.all(finite):
             logger.warning(
@@ -2015,6 +2025,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             )
             labels = labels[finite]
             scores = scores[finite]
+            map_max = map_max[finite]
 
         source_counts = {source: int(sum(str(r.get("source")) == source for r in rows)) for source in ("good", "acceptable", "reject")}
         has_reject = bool(np.any(labels == 1))
@@ -2053,6 +2064,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         self._pending_deployment_threshold_payload = payload
         self._pending_deployment_labels = labels.copy()
         self._pending_deployment_raw_scores = scores.copy()
+        self._pending_deployment_raw_map_max = map_max.copy()
 
         out_dir = self._deployment_threshold_output_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2121,21 +2133,27 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         except (TypeError, ValueError, RuntimeError):
             return None
 
-    def _postprocessor_export_scores(self, raw_scores: np.ndarray) -> tuple[np.ndarray, str]:
-        """Map raw scores through the exact normalization embedded in PT/ONNX export."""
+    def _postprocessor_export_scores(self, raw_scores: np.ndarray, kind: str = "image") -> tuple[np.ndarray, str]:
+        """Map raw scores through the exact normalization embedded in PT/ONNX export.
+
+        ``kind="image"`` maps ``pred_score``; ``kind="pixel"`` maps anomaly-map values (e.g. the per-image map max).
+        """
+        if kind not in {"image", "pixel"}:
+            raise ValueError(f"kind must be 'image' or 'pixel', got {kind!r}")
         values_np = np.asarray(raw_scores, dtype=np.float64)
         post = getattr(self, "post_processor", None)
         if post is None or post is False:
             return values_np.copy(), "raw_postprocessor_disabled"
-        if bool(getattr(post, "return_raw_pred_score", False)):
-            return values_np.copy(), "raw_export_pred_score"
+        raw_flag = "return_raw_pred_score" if kind == "image" else "return_raw_anomaly_map"
+        if bool(getattr(post, raw_flag, False)):
+            return values_np.copy(), "raw_export_pred_score" if kind == "image" else "raw_export_anomaly_map"
         if not bool(getattr(post, "enable_normalization", False)):
             return values_np.copy(), "raw_normalization_disabled"
 
         normalize = getattr(post, "_normalize", None)
-        image_min = getattr(post, "image_min", None)
-        image_max = getattr(post, "image_max", None)
-        image_threshold = getattr(post, "image_threshold", None)
+        image_min = getattr(post, f"{kind}_min", None)
+        image_max = getattr(post, f"{kind}_max", None)
+        image_threshold = getattr(post, f"{kind}_threshold", None)
         if callable(normalize) and isinstance(image_min, torch.Tensor) and isinstance(image_max, torch.Tensor):
             device = image_min.device
             values = torch.as_tensor(values_np, device=device, dtype=torch.float32)
@@ -2201,6 +2219,74 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         ):
             fields[name] = self._tensor_scalar(getattr(post, name, None))
         return fields
+
+    def _map_max_threshold_block(self, labels: np.ndarray) -> dict[str, Any] | None:
+        """Thresholds on the exported ``anomaly_map.max()`` score, for consumers that score images by map max.
+
+        Uses the same calibration rows, criteria, and selection rule as the ``pred_score`` thresholds.
+        """
+        raw = self._pending_deployment_raw_map_max
+        if raw is None or labels is None or raw.size != labels.size:
+            return None
+        export, domain = self._postprocessor_export_scores(raw, kind="pixel")
+        finite = np.isfinite(export)
+        if not np.any(finite):
+            return None
+        map_labels = labels[finite]
+        export = export[finite]
+        has_reject = bool(np.any(map_labels == 1))
+        nonreject = export[map_labels == 0]
+
+        ops: dict[str, Any] = {}
+        if has_reject:
+            for target in self.deployment_target_precisions:
+                key = f"precision_{target:.4f}".rstrip("0").rstrip(".")
+                ops[key] = _target_precision_operating_point_deployment(map_labels, export, float(target))
+        quantiles: dict[str, Any] = {}
+        for q in self.deployment_target_precisions:
+            key = f"nonreject_q{float(q):.4f}".rstrip("0").rstrip(".")
+            quantiles[key] = self._nonreject_quantile_operating_point(nonreject, float(q))
+
+        recommended = None
+        if has_reject:
+            met = [
+                (float(op.get("target_precision", 0.0)), k, op)
+                for k, op in ops.items()
+                if op.get("met") and op.get("threshold") is not None
+            ]
+            best = max(met, default=None, key=lambda item: item[0])
+            if best is not None:
+                target, key, op = best
+                recommended = {
+                    "name": key,
+                    "criterion": "target_precision",
+                    "target_precision": target,
+                    "threshold": float(op["threshold"]),
+                    "observed_precision": float(op.get("precision", 0.0)),
+                    "observed_recall": float(op.get("recall", 0.0)),
+                }
+        else:
+            cands = [(float(op.get("quantile", 0.0)), k, op) for k, op in quantiles.items() if op.get("threshold") is not None]
+            best = max(cands, default=None, key=lambda item: item[0])
+            if best is not None:
+                q, key, op = best
+                recommended = {
+                    "name": key,
+                    "criterion": "nonreject_quantile",
+                    "quantile": q,
+                    "threshold": float(op["threshold"]),
+                    "empirical_fpr": float(op.get("empirical_fpr", 0.0)),
+                    "nonreject_count": int(op.get("nonreject_count", 0)),
+                }
+        return {
+            "score_source": "exported_anomaly_map_max",
+            "score_domain": domain,
+            "decision_rule": {"pass": "score <= threshold", "fail": "score > threshold"},
+            "operating_points": ops,
+            "nonreject_quantiles": quantiles,
+            "recommended": recommended,
+            "recommended_threshold": None if recommended is None else recommended["threshold"],
+        }
 
     def _finalize_deployment_thresholds(self) -> None:
         """Finalize recommended thresholds in exported PT/ONNX score space."""
@@ -2291,8 +2377,11 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                     "nonreject_count": int(op.get("nonreject_count", 0)),
                 }
 
+        map_max_block = self._map_max_threshold_block(labels)
+
         payload = {
             **payload,
+            "map_max": map_max_block,
             "status": "ok" if has_reject else "ok_nonreject_quantile_fallback",
             "score_source_export": "exported_pt_onnx_pred_score",
             "export_pred_score_domain": domain,
@@ -2344,6 +2433,13 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             )
         else:
             logger.warning("No deployment threshold could be recommended from calibration data.")
+        if map_max_block is not None and map_max_block.get("recommended") is not None:
+            logger.info(
+                "RECOMMENDED-MAP-MAX-THRESHOLD %s threshold=%.8f domain=%s",
+                map_max_block["recommended"]["name"],
+                map_max_block["recommended"]["threshold"],
+                map_max_block["score_domain"],
+            )
 
         for key, op in export_ops.items():
             logger.info(
