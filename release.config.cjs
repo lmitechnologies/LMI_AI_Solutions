@@ -15,7 +15,11 @@ module.exports = {
         successCmd: "bash .github/workflows/scripts/publish_release_notes.sh ${nextRelease.gitTag}",
       },
     ],
-    "@semantic-release/github",
+    [
+      "@semantic-release/github",
+      // No "included in version" comment on dependency PRs; each comment emails the PR's watchers.
+      { successCommentCondition: "<% return !issue.labels?.some((label) => label.name === 'dependencies'); %>" },
+    ],
     [
       "@semantic-release/git",
       {
