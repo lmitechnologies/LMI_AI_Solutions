@@ -46,3 +46,6 @@ updates:
       - dependency-name: "anomalib[core]"
       # Build-system floor stays low for JetPack 5 (Python 3.8); setuptools 76+ needs Python 3.9+.
       - dependency-name: "setuptools"
+      # 2.1+ needs numpy>=2.2; the test group pins numpy<2.0.
+      - dependency-name: "label-studio-sdk"
+        versions: [">=2.1"]
