@@ -1,3 +1,23 @@
+## [2.3.0](https://github.com/lmitechnologies/LMI_AI_Solutions/compare/v2.2.0...v2.3.0) (2026-12-03)
+
+### ⚠ BREAKING CHANGES
+
+* **labels:** rename a keypoint's bounding_box_id to parent_id (#493)
+
+### Features
+
+* **cls:** accept the ultralytics8 framework that GoFactory classifiers carry ([#496](https://github.com/lmitechnologies/LMI_AI_Solutions/issues/496)) ([8c21760](https://github.com/lmitechnologies/LMI_AI_Solutions/commit/8c21760f89c4a03d9bebdebd1792456000293c2e))
+* **labels:** convert class-folder datasets to Factory ([#494](https://github.com/lmitechnologies/LMI_AI_Solutions/issues/494)) ([5f144f6](https://github.com/lmitechnologies/LMI_AI_Solutions/commit/5f144f601978d7e54619ca8bc7c705027d0a35cd))
+* **labels:** convert YOLO datasets to json and write Factory's label setup ([#492](https://github.com/lmitechnologies/LMI_AI_Solutions/issues/492)) ([784933d](https://github.com/lmitechnologies/LMI_AI_Solutions/commit/784933d776d9a11edec31632d20fd938459916d2))
+
+### Bug Fixes
+
+* **rf_detr:** run .pth models eagerly so they work with rfdetr 1.12 ([#491](https://github.com/lmitechnologies/LMI_AI_Solutions/issues/491)) ([ade79bc](https://github.com/lmitechnologies/LMI_AI_Solutions/commit/ade79bc43574ffee0575c0c380b901566488266a))
+
+### Code Refactoring
+
+* **labels:** rename a keypoint's bounding_box_id to parent_id ([#493](https://github.com/lmitechnologies/LMI_AI_Solutions/issues/493)) ([ffb1731](https://github.com/lmitechnologies/LMI_AI_Solutions/commit/ffb1731f13af410e18d9799d50aef315b462e79d))
+
 ## [2.2.0](https://github.com/lmitechnologies/LMI_AI_Solutions/compare/v2.1.0...v2.2.0) (2026-11-09)
 
 ### Features
