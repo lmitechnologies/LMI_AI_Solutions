@@ -97,8 +97,9 @@ class YoloCore:
         """
         backend = getattr(self.model, "backend", self.model)  # ultralytics < 8.4 keeps the backend state on AutoBackend
         bindings = getattr(backend, "bindings", None)
-        if isinstance(bindings, dict) and "images" in bindings:  # TensorRT; a dynamic engine's binding starts at its max
-            return int(bindings["images"].shape[0]), bool(backend.dynamic)
+        name = getattr(backend, "input", "images")  # ultralytics < 8.4.212 hardcodes "images"
+        if isinstance(bindings, dict) and name in bindings:  # TensorRT; a dynamic engine's binding starts at its max
+            return int(bindings[name].shape[0]), bool(backend.dynamic)
         session = getattr(backend, "session", None)
         if session is not None and not backend.dynamic:
             return int(session.get_inputs()[0].shape[0]), False

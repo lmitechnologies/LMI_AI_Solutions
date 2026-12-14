@@ -134,13 +134,19 @@ def _self_attrs(cls):
     [
         (AutoBackend, {"backend"}),
         (ONNXBackend, {"session", "dynamic"}),
-        (TensorRTBackend, {"bindings", "dynamic", "bindings[images]"}),
+        (TensorRTBackend, {"bindings", "dynamic"}),
     ],
     ids=["autobackend", "onnx", "tensorrt"],
 )
 def test_ultralytics_source_still_sets_what_engine_batch_reads(owner, attrs):
     """Reads the source, so it needs no model or GPU and catches a TensorRT rename on the CPU runners."""
     assert attrs <= _self_attrs(owner), f"{owner.__name__} no longer sets {sorted(attrs - _self_attrs(owner))}"
+
+
+def test_ultralytics_source_still_names_the_tensorrt_input():
+    """engine_batch looks up the input binding by `input`, or by "images" on ultralytics < 8.4.212."""
+    attrs = _self_attrs(TensorRTBackend)
+    assert {"input", "bindings[images]"} & attrs, "TensorRTBackend sets neither `input` nor bindings['images']"
 
 
 def _backend_of(core):
