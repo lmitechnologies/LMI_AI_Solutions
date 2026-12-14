@@ -1423,7 +1423,7 @@ ci = [
     { name = "onnxslim", specifier = "==0.1.98" },
     { name = "pycocotools", specifier = "==2.0.11" },
     { name = "pytest", specifier = "==9.2.0" },
-    { name = "rfdetr", specifier = "==1.11.2" },
+    { name = "rfdetr", specifier = "==1.12.1" },
     { name = "scikit-learn", specifier = "==1.7.2" },
     { name = "setuptools", specifier = "<82" },
     { name = "shapely", specifier = "==2.1.2" },
@@ -1442,7 +1442,7 @@ gpu = [
     { name = "pycocotools", specifier = "==2.0.11" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-html", specifier = ">=4.1.1" },
-    { name = "rfdetr", specifier = "==1.11.2" },
+    { name = "rfdetr", specifier = "==1.12.1" },
     { name = "scikit-learn", specifier = "==1.7.2" },
     { name = "setuptools", specifier = "<82" },
     { name = "shapely", specifier = "==2.1.2" },
@@ -1461,7 +1461,7 @@ test = [
     { name = "onnxslim", specifier = "==0.1.98" },
     { name = "pycocotools", specifier = "==2.0.11" },
     { name = "pytest", specifier = "==9.2.0" },
-    { name = "rfdetr", specifier = "==1.11.2" },
+    { name = "rfdetr", specifier = "==1.12.1" },
     { name = "scikit-learn", specifier = "==1.7.2" },
     { name = "setuptools", specifier = "<82" },
     { name = "shapely", specifier = "==2.1.2" },
@@ -2816,7 +2816,7 @@ wheels = [
 
 [[package]]
 name = "rfdetr"
-version = "1.11.2"
+version = "1.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
@@ -2842,9 +2842,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "transformers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ee/5c/56408bdb7d30e4fdb7cd332c7d0a29c1fa06bee93fb730359367d8198564/rfdetr-1.11.2.tar.gz", hash = "sha256:11c3395b004c2ffdd30b7bf83c324a2b8caf5e5609c7407c73b484b9ce7454d3", size = 734014, upload-time = "2026-10-04T11:23:11.706Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/13/23/16fe5e734196efde67a83858adbb6ef415410db8e68a02c6dab9bf5c6d28/rfdetr-1.12.1.tar.gz", hash = "sha256:15649123e9d62cab1df950e761ddc1f6b43ee1b9b4e9540b6a75057d418bd831", size = 981932, upload-time = "2026-11-12T13:25:17.813Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/94/a592dd9ba73df327ed82a15665948683b88365428139cc175c540f8a8f84/rfdetr-1.11.2-py3-none-any.whl", hash = "sha256:2f23589567123b59302f1cfa9d14d23630f9f583ee6f3468c5891e33fb103b2a", size = 788908, upload-time = "2026-10-04T11:23:09.757Z" },
+    { url = "https://files.pythonhosted.org/packages/30/09/12b3c68c04ac38e47befa1a6226421405c58e21562a63447ff7d75ae1614/rfdetr-1.12.1-py3-none-any.whl", hash = "sha256:d4671be83f9633f8f3de1a59ab3f9c25b320705175d93c8c788b8e1e8a401724", size = 1051356, upload-time = "2026-11-12T13:25:15.843Z" },
 ]
 
 [[package]]
