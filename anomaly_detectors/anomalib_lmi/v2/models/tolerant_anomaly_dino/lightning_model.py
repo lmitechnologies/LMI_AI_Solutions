@@ -25,6 +25,7 @@ from torch.utils.data import DataLoader
 from torchvision.transforms import v2 as tv_v2
 from torchvision.transforms.v2 import Compose, InterpolationMode, Normalize, Resize
 
+from .encoder_names import remap_legacy_encoder_keys
 from .torch_model import TolerantAnomalyDINOModel
 
 logger = logging.getLogger(__name__)
@@ -799,6 +800,15 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
     def residual_projection_mode(self) -> str:
         """Return the currently persisted deployment projection mode."""
         return self.model.residual_projection_mode
+
+    def load_state_dict(self, state_dict: dict, strict: bool = True, assign: bool = False):
+        # ``load_from_checkpoint`` and Trainer restores enter here, before nn.Module's
+        # recursive loader filters the dict per child, so the legacy unnested backbone
+        # layout of anomalib <= 2.4 checkpoints is remapped for the whole tree (see
+        # encoder_names). The wrapped torch model carries the same shim for direct loads.
+        if hasattr(self.model.feature_encoder, "feature_extractor"):
+            state_dict = remap_legacy_encoder_keys(state_dict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     @staticmethod
     def configure_optimizers() -> None:

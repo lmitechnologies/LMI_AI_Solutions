@@ -19,6 +19,8 @@ from anomalib.data import InferenceBatch
 from anomalib.models.components import KCenterGreedy
 from anomalib.models.image.anomaly_dino.torch_model import AnomalyDINOModel
 
+from .encoder_names import remap_legacy_encoder_keys, resolve_encoder_name
+
 logger = logging.getLogger(__name__)
 
 PATCH_GOOD = 0
@@ -245,6 +247,9 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         image_accept_novelty_guard_enable: bool = False,
         image_accept_novelty_threshold: float = float("inf"),
     ) -> None:
+        # anomalib >= 2.5 resolves DINO encoders through timm, which does not know the legacy
+        # ``dinov2_*`` names; map them so existing configs and checkpoints keep loading.
+        encoder_name = resolve_encoder_name(encoder_name)
         super().__init__(
             num_neighbours=num_neighbours,
             encoder_name=encoder_name,
@@ -489,20 +494,14 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         self.residual_projection_intermediate_enabled = bool(
             self.residual_projection_enable and self.residual_projection_intermediate_layer_names
         )
-        # Anomalib 2.3.3 compatibility:
+        # Feature-extraction compatibility:
         # --------------------------------
-        # AnomalyDINO 2.3.3 uses the custom DinoVisionTransformer returned by
-        # DinoV2Loader. Its public get_intermediate_layers() method accepts an
-        # explicit Sequence[int], applies the same final norm used by stock
-        # AnomalyDINO, and removes CLS/register tokens before returning patch
-        # tokens. Use that API directly rather than replacing feature_encoder
-        # with TimmFeatureExtractor (whose transformer NLC/output_fmt API only
-        # appears in newer Anomalib releases). This preserves one backbone pass
-        # and stock final-feature semantics.
-        #
-        # TODO(anomalib-newer): if upgrading from 2.3.3, revisit this adapter.
-        # Anomalib 2.5.1+ migrated DINO models to timm and exposes richer public
-        # transformer feature-extraction options that may make this path simpler.
+        # Anomalib 2.3.3 exposes DinoVisionTransformer.get_intermediate_layers()
+        # directly on feature_encoder. Anomalib 2.5+ wraps the backbone in
+        # TimmFeatureExtractor; extract_features_with_context() falls back to the
+        # wrapped timm transformer's get_intermediate_layers() (kwarg renamed to
+        # return_prefix_tokens). Both return normed patch tokens in one backbone
+        # pass, and the final block matches stock extract_features semantics.
         self.residual_projection_final_block_index = int(last_block)
 
         self._cached_final_features: torch.Tensor | None = None
@@ -607,20 +606,29 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         On Anomalib 2.3.3 the stock detector uses
         ``feature_encoder.get_intermediate_layers(image, n=1)[0]``. When
         intermediate context is enabled, request the configured block indices
-        plus the final block in a single call. ``norm=True`` and
-        ``return_class_token=False`` match stock patch-token semantics.
+        plus the final block in a single call. ``norm=True`` and exclusion of
+        prefix tokens (``return_class_token``/``return_prefix_tokens`` depending
+        on the Anomalib stack) match stock patch-token semantics.
         """
         if not self.residual_projection_intermediate_enabled:
             return super().extract_features(image_tensor), None
 
         get_layers = getattr(self.feature_encoder, "get_intermediate_layers", None)
         if get_layers is None or not callable(get_layers):
+            # Anomalib 2.5+ wraps the backbone in TimmFeatureExtractor, which has no
+            # get_intermediate_layers; the wrapped timm transformer does. The kwarg was
+            # renamed return_class_token -> return_prefix_tokens (same semantics:
+            # prefix tokens excluded, normed patch tokens only).
+            inner = getattr(self.feature_encoder, "feature_extractor", None)
+            get_layers = getattr(inner, "get_intermediate_layers", None) if inner is not None else None
+            intermediate_kwargs = {"return_prefix_tokens": False}
+        else:
+            intermediate_kwargs = {"return_class_token": False}
+        if get_layers is None or not callable(get_layers):
             raise RuntimeError(
-                "Intermediate residual context is configured for the Anomalib 2.3.3 "
-                "DinoVisionTransformer API, but feature_encoder has no callable "
-                "get_intermediate_layers(). If Anomalib was upgraded, use the newer "
-                "public transformer feature-extraction API or disable "
-                "residual_projection_intermediate_layers."
+                "Intermediate residual context is configured, but neither feature_encoder nor its "
+                "wrapped backbone exposes a callable get_intermediate_layers(). Disable "
+                "residual_projection_intermediate_layers or upgrade the feature-extraction stack."
             )
 
         requested = [
@@ -637,8 +645,8 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                 image_tensor,
                 n=requested,
                 reshape=False,
-                return_class_token=False,
                 norm=True,
+                **intermediate_kwargs,
             )
         if len(outputs) != len(requested):
             raise RuntimeError(
@@ -3284,6 +3292,17 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             "top_mean_projection_magnitude_feature": _nanmean(projected_mag_feature).float(),
         }
         return predictions, diagnostics
+
+    def load_state_dict(self, state_dict: dict, strict: bool = True, assign: bool = False):
+        # Checkpoints saved on anomalib <= 2.4 store the DINOv2 backbone unnested under
+        # ``feature_encoder``; anomalib >= 2.5 nests the timm model under
+        # ``feature_encoder.feature_extractor``. Accept both layouts (see encoder_names).
+        # The remap must happen here, before nn.Module's recursive loader filters the
+        # dict per child: a ``_load_from_state_dict`` override only sees one module's
+        # slice and cannot fix the keys handed to the submodules.
+        if hasattr(self.feature_encoder, "feature_extractor"):
+            state_dict = remap_legacy_encoder_keys(state_dict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def forward_with_diagnostics(
         self,
