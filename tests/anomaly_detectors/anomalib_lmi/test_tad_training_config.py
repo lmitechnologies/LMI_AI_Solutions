@@ -26,18 +26,22 @@ def _touch(root: Path, rel: str, n: int) -> None:
         path.write_bytes(b"")
 
 
-def _prepare(tmp_path: Path, data: dict) -> dict:
+def _prepare_with_config(tmp_path: Path, data: dict, *, name: str = "cfg") -> tuple[dict, dict]:
     cfg = {
         "model": {"class_name": "TolerantAnomalyDINO", "params": {}},
         "data": data,
         "engine": {"default_root_dir": str(tmp_path / "out")},
     }
     try:
-        training_config.prepare_training_config(_DummyModel, cfg, config_path=tmp_path / "cfg.yaml")
+        resolved = training_config.prepare_training_config(_DummyModel, cfg, config_path=tmp_path / f"{name}.yaml")
     except OSError as exc:  # symlink creation needs privileges on Windows
         pytest.skip(f"symlinks unavailable: {exc}")
-    manifest = tmp_path / "out/.tad_auto_split/cfg/split_manifest.json"
-    return json.loads(manifest.read_text())
+    manifest = tmp_path / f"out/.tad_auto_split/{name}/split_manifest.json"
+    return json.loads(manifest.read_text()), resolved
+
+
+def _prepare(tmp_path: Path, data: dict) -> dict:
+    return _prepare_with_config(tmp_path, data)[0]
 
 
 def test_good_root_excludes_nested_acceptable_and_reject(tmp_path):
@@ -74,3 +78,47 @@ def test_normal_only_holdout_opt_in(tmp_path):
     counts = manifest["counts"]["good"]
     assert counts["reference"] == 16
     assert counts["calibration"] + counts["test"] == 4
+
+def _three_group_data(tmp_path: Path) -> dict:
+    data_root = tmp_path / "data"
+    _touch(data_root, "train", 40)
+    _touch(data_root, "acceptable/type_a", 20)
+    _touch(data_root, "reject/type_b", 20)
+    return {"root": str(data_root)}
+
+
+def test_folded_layout_keeps_splits_and_adds_acceptable_to_normal_bank(tmp_path):
+    data = _three_group_data(tmp_path)
+    separate, _ = _prepare_with_config(tmp_path, dict(data), name="separate")
+    folded, resolved = _prepare_with_config(tmp_path, dict(data, acceptable_layout="folded"), name="folded")
+
+    # Same seed, same partitions: candidates stay paired, and ACCEPTABLE is still reported as its own group.
+    assert folded["partitions"] == separate["partitions"]
+    assert separate["tolerance_mode"] == "full"
+    assert folded["tolerance_mode"] == "reject_only"
+    assert folded["acceptable_layout"] == "folded"
+
+    params = resolved["model"]["params"]
+    assert params["acceptable_dir"] is None
+    assert params["reject_dir"] is not None
+    assert params["image_calibration_acceptable_dir"] is not None
+    assert params["diagnostic_acceptable_dir"] is not None
+
+    n_ref_acceptable = folded["counts"]["acceptable"]["reference"]
+    assert folded["folded_acceptable_references"] == n_ref_acceptable
+    bank = Path(resolved["data"]["root"]) / resolved["data"]["normal_dir"]
+    names = [p.name for p in bank.rglob("*.png")]
+    assert sum(n.startswith(training_config.FOLDED_PREFIX) for n in names) == n_ref_acceptable
+    assert len(names) == folded["counts"]["good"]["reference"] + n_ref_acceptable
+    assert "acceptable_layout" not in resolved["data"]
+
+
+def test_auto_layout_trains_as_separate(tmp_path):
+    manifest = _prepare(tmp_path, dict(_three_group_data(tmp_path), acceptable_layout="auto"))
+    assert manifest["acceptable_layout"] == "separate"
+    assert manifest["tolerance_mode"] == "full"
+
+
+def test_unknown_layout_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="acceptable_layout"):
+        _prepare(tmp_path, dict(_three_group_data(tmp_path), acceptable_layout="merged"))

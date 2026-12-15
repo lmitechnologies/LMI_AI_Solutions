@@ -240,6 +240,10 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         # anomaly remains after benign (ACCEPT-like) patches are masked out.
         image_accept_survivor_gate_enable: bool = False,
         image_accept_survivor_threshold: float = float("inf"),
+        # Novelty guard (see _tolerance_forward): whole-image ACCEPT is blocked when the top patches are
+        # farther from the ACCEPT bank than calibrated acceptable images (the image is novel, not acceptable).
+        image_accept_novelty_guard_enable: bool = False,
+        image_accept_novelty_threshold: float = float("inf"),
     ) -> None:
         super().__init__(
             num_neighbours=num_neighbours,
@@ -385,6 +389,8 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         self.register_buffer("image_reject_veto_threshold", torch.tensor(float(image_reject_veto_threshold)))
         self.image_accept_survivor_gate_enable = bool(image_accept_survivor_gate_enable)
         self.register_buffer("image_accept_survivor_threshold", torch.tensor(float(image_accept_survivor_threshold)))
+        self.image_accept_novelty_guard_enable = bool(image_accept_novelty_guard_enable)
+        self.register_buffer("image_accept_novelty_threshold", torch.tensor(float(image_accept_novelty_threshold)))
         self.image_reject_boost_enable = bool(image_reject_boost_enable)
         self.register_buffer(
             "image_reject_boost_advantage_threshold",
@@ -1827,6 +1833,10 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
         if survivor_key not in state_dict and survivor_key in missing_keys:
             # Pre-survivor-gate checkpoints: keep the constructor threshold.
             missing_keys.remove(survivor_key)
+        novelty_key = prefix + "image_accept_novelty_threshold"
+        if novelty_key not in state_dict and novelty_key in missing_keys:
+            # Pre-novelty-guard checkpoints: keep the constructor threshold.
+            missing_keys.remove(novelty_key)
         if not has_persisted_mode:
             # ``super`` records the new buffer as missing in strict mode. Remove
             # only this compatibility key; all other strict-load diagnostics stay.
@@ -2917,6 +2927,20 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
                 survivor_blocked, torch.zeros_like(projected_image_accept_strength), projected_image_accept_strength
             )
 
+        # Novelty guard. Both ACCEPT gates compare d_reject against d_accept, so an unseen defect far from
+        # BOTH banks can still look relatively ACCEPT-like. Require absolute proximity to the ACCEPT bank.
+        novelty_score = _nanmean(finite_da).float()
+        novelty_blocked = torch.zeros((b,), dtype=torch.bool, device=device)
+        if bool(getattr(self, "image_accept_novelty_guard_enable", False)):
+            novelty_threshold32 = self.image_accept_novelty_threshold.to(device=device, dtype=torch.float32)
+            novelty_blocked = torch.isfinite(novelty_score) & (novelty_score > novelty_threshold32)
+            raw_image_accept_strength = torch.where(
+                novelty_blocked, torch.zeros_like(raw_image_accept_strength), raw_image_accept_strength
+            )
+            projected_image_accept_strength = torch.where(
+                novelty_blocked, torch.zeros_like(projected_image_accept_strength), projected_image_accept_strength
+            )
+
         raw_image_accept = raw_image_accept_strength > 0.0
         projected_image_accept = projected_image_accept_strength > 0.0
         image_accept_strength = torch.maximum(raw_image_accept_strength, projected_image_accept_strength)
@@ -3139,6 +3163,7 @@ class TolerantAnomalyDINOModel(AnomalyDINOModel):
             "accept_decision_transition_width": torch.full((b,), ACCEPT_DECISION_TRANSITION_WIDTH, device=device, dtype=torch.float32),
             "survivor_score": survivor_score.float(),
             "survivor_gate_blocked": survivor_blocked.float(),
+            "novelty_guard_blocked": novelty_blocked.float(),
             "top_mean_local_accept_strength": torch.gather(accept_strength_full, 1, top_idx).mean(dim=1).float(),
             "image_reject_boost_applied": reject_boost_applied.float(),
             "image_reject_boost_evidence": reject_boost_evidence.float(),

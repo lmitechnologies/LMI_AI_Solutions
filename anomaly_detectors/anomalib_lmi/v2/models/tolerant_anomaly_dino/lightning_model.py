@@ -268,6 +268,10 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         # Threshold = this quantile of calibration ACCEPTABLE survivor scores.
         image_accept_survivor_gate_enable: bool = False,
         image_accept_survivor_quantile: float = 0.99,
+        # Novelty guard: block whole-image ACCEPT when top patches are far from the ACCEPT bank.
+        # Threshold = this quantile of calibration ACCEPTABLE top_mean_d_accept.
+        image_accept_novelty_guard_enable: bool = False,
+        image_accept_novelty_quantile: float = 0.99,
         # calibrated continuous REJECT evidence (v5)
         image_reject_boost_enable: bool = True,
         image_reject_boost_advantage_threshold: float = 0.0,
@@ -463,6 +467,10 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         if not 0.0 < self.image_accept_survivor_quantile <= 1.0:
             raise ValueError("image_accept_survivor_quantile must be in (0, 1]")
         self.survivor_gate_calibration: dict[str, Any] = {"status": "not_run"}
+        self.image_accept_novelty_quantile = float(image_accept_novelty_quantile)
+        if not 0.0 < self.image_accept_novelty_quantile <= 1.0:
+            raise ValueError("image_accept_novelty_quantile must be in (0, 1]")
+        self.novelty_guard_calibration: dict[str, Any] = {"status": "not_run"}
 
         self.image_reject_boost_calibrate = bool(image_reject_boost_calibrate)
         self.image_reject_boost_target_precision = float(image_reject_boost_target_precision)
@@ -567,6 +575,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             shared_residual_decontamination_min_keep_per_image=shared_residual_decontamination_min_keep_per_image,
             shared_residual_decontamination_keep_topk_per_image=shared_residual_decontamination_keep_topk_per_image,
             image_accept_survivor_gate_enable=image_accept_survivor_gate_enable,
+            image_accept_novelty_guard_enable=image_accept_novelty_guard_enable,
             t_normal=t_normal,
             t_known=t_known,
             t_accept_known=t_accept_known,
@@ -1250,6 +1259,42 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
         )
         return rows
 
+    def _calibrate_novelty_guard(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fit the novelty threshold on ACCEPTABLE calibration ``top_mean_d_accept``; return ``rows`` unchanged.
+
+        Like the survivor gate, this is an extra veto, so ACCEPT rules are still fit on all rows.
+        """
+        if not bool(getattr(self.model, "image_accept_novelty_guard_enable", False)):
+            return rows
+        acc = np.asarray(
+            [
+                float(r["top_mean_d_accept"])
+                for r in rows
+                if r.get("source") == "acceptable" and r.get("top_mean_d_accept") is not None
+            ],
+            dtype=np.float64,
+        )
+        threshold = float(np.quantile(acc, self.image_accept_novelty_quantile)) if acc.size else float("inf")
+        if not acc.size:
+            logger.warning("Novelty guard: no ACCEPTABLE calibration distances; guard disabled by an infinite threshold.")
+        self.model.image_accept_novelty_threshold.fill_(threshold)
+        blocked = {"good": 0, "acceptable": 0, "reject": 0}
+        for row in rows:
+            dist = row.get("top_mean_d_accept")
+            if dist is not None and float(dist) > threshold:
+                source = str(row.get("source"))
+                blocked[source] = blocked.get(source, 0) + 1
+        counts = {s: int(sum(r.get("source") == s for r in rows)) for s in blocked}
+        self.novelty_guard_calibration = {
+            "threshold": threshold,
+            "quantile": float(self.image_accept_novelty_quantile),
+            "acceptable_distance_count": int(acc.size),
+            "blocked": blocked,
+            "counts": counts,
+        }
+        logger.info("NOVELTY-GUARD-CALIBRATION threshold=%.6f blocked=%s counts=%s", threshold, blocked, counts)
+        return rows
+
     def _run_joint_image_accept_calibration(self) -> None:
         """Jointly calibrate raw and projected whole-image ACCEPT thresholds.
 
@@ -1321,7 +1366,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             float(self.projected_image_accept_max_reject_false_accept_rate),
         )
         calibration = _calibrate_joint_image_accept_rule(
-            self._calibrate_survivor_gate(rows),
+            self._calibrate_novelty_guard(self._calibrate_survivor_gate(rows)),
             mode=mode,
             max_combined_reject_false_accept_rate=union_budget,
             raw_safety_margin=self.image_accept_safety_margin,
@@ -1474,7 +1519,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             return
 
         calibration = _calibrate_image_accept_rule(
-            self._calibrate_survivor_gate(rows),
+            self._calibrate_novelty_guard(self._calibrate_survivor_gate(rows)),
             max_reject_false_accept_rate=self.image_accept_max_reject_false_accept_rate,
             safety_margin=self.image_accept_safety_margin,
             min_threshold=self.image_accept_min_threshold,
@@ -1567,7 +1612,7 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
             return
 
         calibration = _calibrate_projected_image_accept_rule(
-            self._calibrate_survivor_gate(rows),
+            self._calibrate_novelty_guard(self._calibrate_survivor_gate(rows)),
             mode=mode,
             max_combined_reject_false_accept_rate=self.projected_image_accept_max_reject_false_accept_rate,
             safety_margin=self.projected_image_accept_safety_margin,
@@ -2578,6 +2623,12 @@ class TolerantAnomalyDINO(MemoryBankMixin, AnomalibModule):
                 ),
                 "image_accept_survivor_quantile": float(self.image_accept_survivor_quantile),
                 "survivor_gate_calibration": dict(self.survivor_gate_calibration),
+                "image_accept_novelty_guard_enable": bool(getattr(self.model, "image_accept_novelty_guard_enable", False)),
+                "image_accept_novelty_threshold": float(
+                    getattr(self.model, "image_accept_novelty_threshold", torch.tensor(float("inf"))).detach().float().cpu()
+                ),
+                "image_accept_novelty_quantile": float(self.image_accept_novelty_quantile),
+                "novelty_guard_calibration": dict(self.novelty_guard_calibration),
                 "image_reject_boost_enable": bool(self.model.image_reject_boost_enable),
                 "image_reject_boost_advantage_threshold": float(self.model.image_reject_boost_advantage_threshold.detach().float().cpu()),
                 "image_reject_boost_lambda": float(self.model.image_reject_boost_lambda.detach().float().cpu()),

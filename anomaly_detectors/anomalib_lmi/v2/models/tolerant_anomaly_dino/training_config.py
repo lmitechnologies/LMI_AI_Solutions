@@ -69,6 +69,8 @@ STANDARD_DEFAULTS: dict[str, Any] = {
     "joint_image_accept_calibrate": True,
     "image_accept_survivor_gate_enable": False,
     "image_accept_survivor_quantile": 0.99,
+    "image_accept_novelty_guard_enable": False,
+    "image_accept_novelty_quantile": 0.99,
     "image_reject_boost_enable": True,
     "image_reject_boost_advantage_threshold": 0.0,
     "image_reject_boost_lambda": 0.0,
@@ -134,7 +136,14 @@ DATA_KEYS = {
     "stratify_acceptable",
     "stratify_reject",
     "normal_only_holdout",
+    "acceptable_layout",
 }
+
+# How ACCEPTABLE reference images are used: their own ACCEPT bank ("separate") or added to the GOOD normal bank
+# ("folded"). Splits and reporting keep ACCEPTABLE as its own group either way. "auto" is resolved by auto_tune;
+# a plain training run treats it as "separate".
+ACCEPTABLE_LAYOUTS = ("auto", "separate", "folded")
+FOLDED_PREFIX = "acceptable__"
 
 # If these are already supplied in model.params the caller is intentionally using
 # the legacy/advanced explicit split interface; autosplitting stays out of the way.
@@ -358,6 +367,24 @@ def _materialize_split_tree(
                 _safe_symlink(source, group_out / rel)
 
 
+def resolve_acceptable_layout(data_cfg: dict) -> str:
+    """Validated ``data.acceptable_layout`` (default ``auto``)."""
+    layout = str(data_cfg.get("acceptable_layout", "auto")).strip().lower()
+    if layout not in ACCEPTABLE_LAYOUTS:
+        raise ValueError(f"data.acceptable_layout must be one of {ACCEPTABLE_LAYOUTS}, got {layout!r}")
+    return layout
+
+
+def _fold_acceptable_into_good(split_root: Path, source_root: Path, references: list[Path]) -> int:
+    """Link ACCEPTABLE reference images into ``reference/good`` under flat, prefixed names; returns the count."""
+    good_out = split_root / "reference" / "good"
+    good_out.mkdir(parents=True, exist_ok=True)
+    for source in references:
+        flat = "__".join(source.relative_to(source_root).parts)
+        _safe_symlink(source, good_out / f"{FOLDED_PREFIX}{flat}")
+    return len(references)
+
+
 def _path_or_none(path: Path, count: int) -> str | None:
     return str(path) if count > 0 else None
 
@@ -398,6 +425,45 @@ def _configure_defect_augmentations(params: dict[str, Any], data_cfg: dict[str, 
         params["defect_augmentation_include_original"] = bool(data_cfg.get("defect_augmentation_include_original", True))
 
 
+def group_dir_names(data_cfg: dict) -> dict[str, str]:
+    """Per-group directory names under ``data.root`` (GOOD is required, the others are optional)."""
+    return {
+        "good": str(data_cfg.get("normal_dir", "train")),
+        "acceptable": str(data_cfg.get("acceptable_dir", "acceptable")),
+        "reject": str(data_cfg.get("reject_dir", "reject")),
+    }
+
+
+def resolve_group_roots(data_cfg: dict) -> dict[str, Path]:
+    """Per-group roots under ``data.root``."""
+    root = Path(data_cfg.get("root", "/app/data/")).expanduser()
+    return {group: root / name for group, name in group_dir_names(data_cfg).items()}
+
+
+def resolve_split_settings(data_cfg: dict) -> dict[str, Any]:
+    """Split knobs, shared by the autosplitter and the preflight checks in :mod:`auto_tune`."""
+    seed = int(data_cfg.get("split_seed", data_cfg.get("seed", 1337)))
+    test_mode = str(data_cfg.get("test_split_mode", "synthetic")).lower()
+    test_ratio = 0.0 if test_mode == "none" else float(data_cfg.get("test_split_ratio", 0.2))
+    if not 0.0 <= test_ratio < 1.0:
+        raise ValueError("data.test_split_ratio must be in [0, 1)")
+
+    val_mode = str(data_cfg.get("val_split_mode", "same_as_test")).lower()
+    val_ratio = float(data_cfg.get("val_split_ratio", 0.5))
+    if not 0.0 <= val_ratio <= 1.0:
+        raise ValueError("data.val_split_ratio must be in [0, 1]")
+
+    return {
+        "seed": seed,
+        "test_split_mode": test_mode,
+        "test_split_ratio": test_ratio,
+        "val_split_mode": val_mode,
+        "val_split_ratio": val_ratio,
+        "calibration_fraction": 0.0 if val_mode == "none" else val_ratio,
+        "normal_only_holdout": bool(data_cfg.get("normal_only_holdout", False)),
+    }
+
+
 def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dict:
     """Resolve concise TAD YAML into a leakage-safe internal training config."""
     cfg = copy.deepcopy(cfg)
@@ -421,12 +487,8 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
         return cfg
 
     root = Path(data_cfg.get("root", "/app/data/")).expanduser()
-    names = {
-        "good": str(data_cfg.get("normal_dir", "train")),
-        "acceptable": str(data_cfg.get("acceptable_dir", "acceptable")),
-        "reject": str(data_cfg.get("reject_dir", "reject")),
-    }
-    source_roots = {group: root / name for group, name in names.items()}
+    names = group_dir_names(data_cfg)
+    source_roots = resolve_group_roots(data_cfg)
 
     extensions = _normalize_extensions(data_cfg.get("extensions"))
     source_images = {group: _iter_images(path, extensions) for group, path in source_roots.items()}
@@ -434,20 +496,16 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
     if not source_images["good"]:
         raise RuntimeError(f"TolerantAnomalyDINO requires normal images; none found in {source_roots['good']}")
 
-    seed = int(data_cfg.get("split_seed", data_cfg.get("seed", 1337)))
-    test_mode = str(data_cfg.get("test_split_mode", "synthetic")).lower()
-    test_ratio = 0.0 if test_mode == "none" else float(data_cfg.get("test_split_ratio", 0.2))
-    if not 0.0 <= test_ratio < 1.0:
-        raise ValueError("data.test_split_ratio must be in [0, 1)")
-
-    val_mode = str(data_cfg.get("val_split_mode", "same_as_test")).lower()
-    val_ratio = float(data_cfg.get("val_split_ratio", 0.5))
-    if not 0.0 <= val_ratio <= 1.0:
-        raise ValueError("data.val_split_ratio must be in [0, 1]")
-    calibration_fraction = 0.0 if val_mode == "none" else val_ratio
+    settings = resolve_split_settings(data_cfg)
+    seed = settings["seed"]
+    test_mode = settings["test_split_mode"]
+    test_ratio = settings["test_split_ratio"]
+    val_mode = settings["val_split_mode"]
+    val_ratio = settings["val_split_ratio"]
+    calibration_fraction = settings["calibration_fraction"]
 
     # Without ACCEPTABLE/REJECT data a GOOD holdout only feeds the quantile fallback, so keep all GOOD for the bank by default.
-    normal_only_holdout = bool(data_cfg.get("normal_only_holdout", False))
+    normal_only_holdout = settings["normal_only_holdout"]
     good_test_ratio = test_ratio
     if not source_images["acceptable"] and not source_images["reject"] and not normal_only_holdout:
         good_test_ratio = 0.0
@@ -493,8 +551,16 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
     _materialize_split_tree(split_root, source_roots, splits)
     artifact_root.mkdir(parents=True, exist_ok=True)
 
-    has_acceptable = bool(source_images["acceptable"])
     has_reject = bool(source_images["reject"])
+    acceptable_layout = resolve_acceptable_layout(data_cfg)
+    if acceptable_layout == "auto":
+        acceptable_layout = "separate"
+    n_folded = 0
+    if acceptable_layout == "folded" and source_images["acceptable"]:
+        n_folded = _fold_acceptable_into_good(split_root, source_roots["acceptable"], splits["acceptable"]["reference"])
+        logger.info("TAD acceptable_layout=folded: %d ACCEPTABLE reference images added to the GOOD normal bank.", n_folded)
+    # Folded ACCEPTABLE images have no bank of their own, so the tolerance mode is chosen as if they were absent.
+    has_acceptable = bool(source_images["acceptable"]) and acceptable_layout == "separate"
     if has_acceptable and has_reject:
         tolerance_mode = "full"
     elif has_acceptable:
@@ -542,9 +608,10 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
             }
         )
         logger.warning(
-            "TAD data mode: REJECT-only (0 acceptable, %d reject). "
+            "TAD data mode: REJECT-only (%d reject, %d acceptable folded into GOOD). "
             "Standalone reject boosting and good-vs-reject threshold calibration enabled.",
             len(source_images["reject"]),
+            n_folded,
         )
     else:
         params.update(
@@ -639,6 +706,8 @@ def prepare_training_config(model_class, cfg: dict, *, config_path: Path) -> dic
             for group in ("good", "acceptable", "reject")
         },
         "tolerance_mode": tolerance_mode,
+        "acceptable_layout": acceptable_layout,
+        "folded_acceptable_references": n_folded,
         "capabilities": {
             "accept_suppression": tolerance_mode in {"accept_only", "full"},
             "reject_boost": tolerance_mode in {"reject_only", "full"},
