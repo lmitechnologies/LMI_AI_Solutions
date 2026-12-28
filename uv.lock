@@ -1430,7 +1430,7 @@ ci = [
     { name = "tabulate", specifier = ">=0.9.0" },
     { name = "torch", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "lmi-ai-solutions", group = "ci" } },
     { name = "torchvision", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "lmi-ai-solutions", group = "ci" } },
-    { name = "ultralytics", specifier = "==8.4.212" },
+    { name = "ultralytics", specifier = "==8.4.220" },
 ]
 gpu = [
     { name = "label-studio-sdk", specifier = "==2.0.5" },
@@ -1452,7 +1452,7 @@ gpu = [
     { name = "torch", marker = "platform_machine == 'x86_64'", index = "https://download.pytorch.org/whl/cu124", conflict = { package = "lmi-ai-solutions", group = "gpu" } },
     { name = "torchvision", marker = "platform_machine != 'x86_64'" },
     { name = "torchvision", marker = "platform_machine == 'x86_64'", index = "https://download.pytorch.org/whl/cu124", conflict = { package = "lmi-ai-solutions", group = "gpu" } },
-    { name = "ultralytics", specifier = "==8.4.212" },
+    { name = "ultralytics", specifier = "==8.4.220" },
 ]
 test = [
     { name = "label-studio-sdk", specifier = "==2.0.5" },
@@ -1466,7 +1466,7 @@ test = [
     { name = "setuptools", specifier = "<82" },
     { name = "shapely", specifier = "==2.1.2" },
     { name = "tabulate", specifier = ">=0.9.0" },
-    { name = "ultralytics", specifier = "==8.4.212" },
+    { name = "ultralytics", specifier = "==8.4.220" },
 ]
 
 [[package]]
@@ -4192,7 +4192,7 @@ wheels = [
 
 [[package]]
 name = "ultralytics"
-version = "8.4.212"
+version = "8.4.220"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or python_full_version >= '3.13'" },
@@ -4222,9 +4222,9 @@ dependencies = [
     { name = "ultralytics-platform", marker = "python_full_version >= '3.11' and python_full_version < '3.13'" },
     { name = "ultralytics-thop" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bd/1a/79e8799b07f253dc713ecccef37cce4672b0cb193b1606deda04409e791a/ultralytics-8.4.212.tar.gz", hash = "sha256:51bfa8c0e65b96c2d7dbad3da01b8988feb1f6632f910ecbc6092fcd4e63525f", size = 1323859, upload-time = "2026-11-13T13:09:19.367Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/75/0301078a3c99ade5f6131365246a0865bb882027efec11ecd2ce0af6ffe7/ultralytics-8.4.220.tar.gz", hash = "sha256:90038afc3f6176df2ff27218e949c2ab77798b686572e1991b2db8bb32656f32", size = 1335455, upload-time = "2026-11-26T18:17:30.901Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/f0/3250658cec8997a76326d41780dfd75e0d53280c7eb373a8aad6d4031008/ultralytics-8.4.212-py3-none-any.whl", hash = "sha256:bde0e699973fd03c7021bf7e4a1553e459e4932e322d8a24aee9eb90478b9136", size = 1463824, upload-time = "2026-11-13T13:09:14.695Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/12/5b23f249cdad87909b55128f505b9f032204cf0774fe5a476ed47fd264d3/ultralytics-8.4.220-py3-none-any.whl", hash = "sha256:c5368c14600e043781354b8223b53d8ff5fcd65b350c843188203c29e39b0b06", size = 1474699, upload-time = "2026-11-26T18:17:26.551Z" },
 ]
 
 [[package]]
